@@ -1,0 +1,5 @@
+[package]
+name = "eventcontract"
+
+[deps]
+ns3events = { path = ".." }

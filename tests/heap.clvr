@@ -1,0 +1,108 @@
+package eventcontract
+
+import ns3events.*
+
+// Use a tick-bucket oracle independent of heap shape and the ordering predicate.
+fun heapTrace(): Bool {
+  var s = simulation()
+  var ids = Buf<EventId>()
+  for (i in 0u32 until 96u32) {
+    ids.push(schedule(s, ((i * 37u32) % 13u32).toU64(), i))
+  }
+  for (i in 0u32 until 96u32) {
+    if (i % 5u32 == 0u32) { remove(s, ids[i.toU64()]) }
+    else if (i % 7u32 == 0u32) { cancel(s, ids[i.toU64()]) }
+  }
+  replaceScheduler(s)
+  for (i in 0u32 until 96u32) {
+    if (i % 5u32 == 0u32) {
+      schedule(s, ((i * 37u32) % 13u32).toU64(), 100u32 + i)
+      cancel(s, ids[i.toU64()])
+      remove(s, ids[i.toU64()])
+    }
+  }
+
+  var actual = Buf<U32>()
+  var valid = true
+  run(s) { sim, id, label ->
+    if (isPending(sim, id) || id.tick != sim.now) { valid = false }
+    actual.push(label)
+  }
+  var expected = Buf<U32>()
+  for (tick in 0u32 until 13u32) {
+    for (i in 0u32 until 96u32) {
+      if ((i * 37u32) % 13u32 == tick && i % 5u32 != 0u32 && i % 7u32 != 0u32) { expected.push(i) }
+    }
+    for (i in 0u32 until 96u32) {
+      if ((i * 37u32) % 13u32 == tick && i % 5u32 == 0u32) { expected.push(100u32 + i) }
+    }
+  }
+  if (!valid || actual.len != expected.len || s.processed != 96u64) { return false }
+  for (i in 0u64 until actual.len) {
+    if (actual[i] != expected[i]) { return false }
+  }
+  true
+}
+
+test "indexed removal, migration and slot reuse preserve an independent tick-bucket trace" {
+  check(heapTrace())
+}
+
+fun recycleTrace(): Bool {
+  var s = simulation()
+  val old = scheduleDestroy(s, 42u32)
+  remove(s, old)
+  val first = scheduleNow(s, 1u32)
+  var ok = old.slot == first.slot
+  run(s) { sim, current, label ->
+    if (label < 100u32) {
+      val next = schedule(sim, 1u64, label + 1u32)
+      cancel(sim, current)
+      remove(sim, old)
+      if (next.slot != current.slot || !isPending(sim, next)) { ok = false }
+    }
+  }
+  val last = scheduleDestroy(s, 3u32)
+  var cleanup = 0u32
+  destroy(s) { sim, id, label ->
+    cleanup = cleanup + 1u32
+    if (id != last || label != 3u32) { ok = false }
+  }
+  ok && s.now == 99u64 && s.processed == 100u64 && last.slot == old.slot && cleanup == 1u32
+}
+
+test "a one-event chain reuses its slot without reviving callback or finalizer handles" {
+  check(recycleTrace())
+}
+
+test "realtime rechecks stop and the head if a due decision becomes stale" {
+  var s = simulation()
+  var p = Pacer(Pace.Idle, false, 0u64)
+  val first = scheduleNow(s, 0u32)
+  schedule(s, 5u64, 1u32)
+  startPacer(s, p)
+  pacedPoll(s, p, 0u64)
+  remove(s, first)
+  var calls = 0u64
+  pacedDispatch(s, p, 0u64) { sim, id, label -> calls = calls + 1u64 }
+  check(calls == 0u64 && s.processed == 0u64 && p.phase == Pace.TimedWait)
+  pacedPoll(s, p, 5u64)
+  stop(s)
+  pacedDispatch(s, p, 5u64) { sim, id, label -> calls = calls + 1u64 }
+  check(calls == 0u64 && s.future.len == 1u64 && p.phase == Pace.Halted)
+}
+
+test "the run entry point calls the pre-event hook for canceled slots and nested work" {
+  var s = simulation()
+  val silent = schedule(s, 3u64, 0u32)
+  cancel(s, silent)
+  scheduleWithContext(s, 7u32, 5u64, 1u32)
+  var ticks = Buf<U64>()
+  var delivered = 0u32
+  runWithHook(s, { sim, id -> ticks.push(sim.now) }) { sim, id, label ->
+    delivered = delivered + 1u32
+    if (label == 1u32) { scheduleNow(sim, 2u32) }
+  }
+  check(ticks.len == 3u64 && ticks[0u64] == 0u64 && ticks[1u64] == 3u64 && ticks[2u64] == 5u64)
+  check(delivered == 2u32 && s.context == 7u32)
+}

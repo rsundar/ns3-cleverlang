@@ -1,0 +1,30 @@
+package ns3events
+
+// The facade keeps its implementation installed while destroy callbacks run.
+// Destroy and handle queries can inspect an empty facade without creating it.
+enum FacadePhase { Vacant, Live, Finalizing }
+data Facade(val phase: FacadePhase, val engine: Simulation)
+
+fun install(f: &mut Facade): Bool {
+  if (f.phase != FacadePhase.Vacant) { return false }
+  f.engine = simulation()
+  f.phase = FacadePhase.Live
+  true
+}
+
+fun facadeNow(f: &mut Facade): U64 {
+  if (f.phase == FacadePhase.Vacant) { install(f) }
+  f.engine.now
+}
+
+fun facadePending(f: &Facade, id: EventId): Bool =
+  f.phase != FacadePhase.Vacant && isPending(f.engine, id)
+
+fun closeFacade(f: &mut Facade, notify: (&mut Simulation, EventId, U32) -> Unit)
+  requires f.phase != FacadePhase.Finalizing
+{
+  if (f.phase == FacadePhase.Vacant) { return }
+  f.phase = FacadePhase.Finalizing
+  destroy(f.engine, notify)
+  f.phase = FacadePhase.Vacant
+}

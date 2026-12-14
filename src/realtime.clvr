@@ -1,0 +1,57 @@
+package ns3events
+
+// RealtimeSimulatorImpl's clock is a normalized wall-clock INPUT to this model.
+// Polling after a producer signal reselects the current head. Hard-limit failure
+// is observed as a terminal outcome instead of aborting the acceptance runner.
+enum Pace { Idle, EmptyWait, TimedWait, Due, Halted, MissedLimit }
+data Pacer(val phase: Pace, val hard: Bool, val limit: U64, val observedWall: U64 = 0u64)
+
+fun startPacer(s: &mut Simulation, p: &mut Pacer)
+  requires !s.closed && (p.phase == Pace.Idle || p.phase == Pace.Halted)
+{
+  s.stopped = false
+  p.phase = Pace.EmptyWait
+}
+
+fun pacedPoll(s: &Simulation, p: &mut Pacer, wall: U64) {
+  if (p.phase == Pace.Idle || p.phase == Pace.Halted || p.phase == Pace.MissedLimit) { return }
+  p.observedWall = wall
+  if (s.stopped) { p.phase = Pace.Halted; return }
+  if (s.future.len == 0u64) { p.phase = Pace.EmptyWait; return }
+  val tick = s.events[nextSlot(s)].tick
+  p.phase = if (tick > wall) { Pace.TimedWait } else { Pace.Due }
+}
+
+fun clockDistance(a: U64, b: U64): U64 = if (a >= b) { a - b } else { b - a }
+
+// A second clock observation after synchronization measures absolute jitter.
+fun pacedDispatchWithHook(s: &mut Simulation, p: &mut Pacer, finalWall: U64,
+                  before: (&Simulation, EventId) -> Unit,
+                  notify: (&mut Simulation, EventId, U32) -> Unit) requires p.phase == Pace.Due {
+  // Stop or removal can invalidate a previous Due decision before dispatch.
+  val observed = p.observedWall
+  pacedPoll(s, p, observed)
+  if (p.phase != Pace.Due) { return }
+  val i = popNext(s)
+  val id = handleAt(s, i)
+  before(s, id)
+  val e = enterEvent(s, i)
+  if (p.hard && clockDistance(finalWall, e.tick) > p.limit) { p.phase = Pace.MissedLimit; return }
+  invokeEvent(s, id, e, notify)
+  pacedPoll(s, p, finalWall)
+}
+
+fun pacedDispatch(s: &mut Simulation, p: &mut Pacer, finalWall: U64,
+                  notify: (&mut Simulation, EventId, U32) -> Unit) {
+  pacedDispatchWithHook(s, p, finalWall, { sim, id -> }, notify)
+}
+
+// Foreign thread only. The target must fit signed simulation time and be at
+// or after the current simulated tick, as required by ScheduleWithContext.
+fun pacedSubmit(s: &mut Simulation, p: &Pacer, wall: U64, context: U32, delay: U64, label: U32)
+  requires !s.closed && p.phase != Pace.MissedLimit
+{
+  val running = p.phase == Pace.EmptyWait || p.phase == Pace.TimedWait || p.phase == Pace.Due
+  val base = if (running) { wall } else { s.now }
+  scheduleWithContext(s, context, base + delay - s.now, label)
+}

@@ -1,6 +1,6 @@
 # State machines in the ns-3 core event suites
 
-These acceptance models describe the default and realtime engines, the callback protocols in their fixtures, and the core helpers that own scheduled events. The reference is ns-3 commit `7153eeda69d4ee23fe0359c27f27cec7927c4af5`. Each row names an entry point in [the executable CleverLang model](event_model.clvr).
+These acceptance models describe the default and realtime engines, the callback protocols in their fixtures, and the core helpers that own scheduled events. The reference is ns-3 commit `7153eeda69d4ee23fe0359c27f27cec7927c4af5`. Each row names an entry point in the [reference engine](reference/engine.clvr) or a fixture in the [shared CleverLang contract](event_model.clvr).
 
 | State machine | Transitions and acceptance observations | Model entry points | Upstream |
 | --- | --- | --- | --- |
@@ -20,16 +20,34 @@ These acceptance models describe the default and realtime engines, the callback 
 | Watchdog | Ping arms a check or extends the logical deadline. The already queued check can wake early and rearm. Expiry invokes the callback once. A later ping starts another cycle, and destruction cancels its pending check. | `ping`, `watchdogDue` | [watchdog](https://gitlab.com/nsnam/ns-3-dev/-/blob/7153eeda69d4ee23fe0359c27f27cec7927c4af5/src/core/model/watchdog.cc), [watchdog](https://gitlab.com/nsnam/ns-3-dev/-/blob/7153eeda69d4ee23fe0359c27f27cec7927c4af5/src/core/test/watchdog-test-suite.cc) |
 | Trickle interval and transmission | Enable opens an interval with two pending deadlines. Consistent events increment the counter. Inconsistency above the minimum resets both deadlines. At a tie, the boundary decides transmission using the closing interval's counter exactly once. Intervals double to the cap. Stop retires both deadlines. | `openInterval`, `transmitAllowed`, `rollInterval`, `inconsistent`, `stopTrickle` | [trickle-timer](https://gitlab.com/nsnam/ns-3-dev/-/blob/7153eeda69d4ee23fe0359c27f27cec7927c4af5/src/core/model/trickle-timer.cc), [trickle-timer](https://gitlab.com/nsnam/ns-3-dev/-/blob/7153eeda69d4ee23fe0359c27f27cec7927c4af5/src/core/test/trickle-timer-test-suite.cc) |
 
-## Running the models
+## Using the event engine
 
-From the repository root with CleverLang 0.2.3 on the path, run
+The [ns3events package](../src/engine.clvr) provides the event loop, [realtime pacing](../src/realtime.clvr), [timers and event ownership](../src/timers.clvr), and the [simulator facade](../src/facade.clvr). Add a local `ns3events` path dependency in the consuming package's `[deps]` section and import `ns3events.*`. For example, this function returns tick 15 after its first callback schedules another event five ticks later.
+
+```clever
+fun completionTick(): U64 {
+  var s = simulation()
+  schedule(s, 10u64, 1u32)
+  run(s) { sim, id, label ->
+    if (label == 1u32) { schedule(sim, 5u64, 2u32) }
+  }
+  return s.now
+}
+```
+
+An indexed binary heap orders events by tick and UID. Inspecting the head takes constant time. Inserting, popping and removing an arbitrary pending event take logarithmic heap work. Handles carry a slot, UID and timestamp. Retired slots can serve new events immediately, and the UID check keeps a handle scoped to its original registration within a simulator lifetime. Finalizers use a separate FIFO and can append or withdraw cleanup during teardown.
+
+The event loop has one owner. A host using real threads must serialize producer requests before calling `submitFromWorker` or `pacedSubmit`. For realtime operation, the host supplies normalized clock readings to `pacedPoll` and `pacedDispatch` and handles waits and wakeups. Use `runWithHook` or `pacedDispatchWithHook` to observe the previous clock and context at the pre-event boundary.
+
+## Running the acceptance checks
+
+With CleverLang 0.2.3 on the path, run this from the repository root.
 
 ```sh
-clever check acceptance/event_model.clvr
-clever test acceptance/event_model.clvr
-clever prove acceptance/event_model.clvr -o /tmp/ns3-event-laws.json
-clever prove acceptance/event_model.clvr --verify /tmp/ns3-event-laws.json
+./tests/verify.sh
 ```
+
+The script type-checks and tests the same contract twice. The acceptance package selects the scan-based reference engine. The tests package selects the runtime and links to the same scenario file. For each backend the script also proves the five laws and verifies the proof manifest. It then runs the runtime regressions and exercises heap ordering and slot reuse through the native C backend. To run just the shared scenarios for one backend, use `clever test acceptance/event_model.clvr` or `clever test tests/event_model.clvr`.
 
 The tests enumerate all 27 assignments of three ticks to three events and all 81 length-four cancel/remove/run sequences for one handle. Worker scenarios exercise 0, 2, 10 and 20 workers with forward and reverse submission orders. Five bit-vector laws cover chronological precedence, same-tick UID order, symmetric jitter, and bounded interval growth. The lifecycle scenarios are executable tests. Only the five stated laws have kernel proofs.
 

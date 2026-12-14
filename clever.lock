@@ -1,0 +1,4 @@
+# clever.lock (SPEC-v3 §8.4): the trust surface of every dependency this package
+# uses. Written by `clever lock --accept`; `clever build` fails when it differs.
+version 1
+toolchain clever sha256:01a5d5877a34178a17356e85643ea30eb17561d216fd7a1df83203df4dbb3b45

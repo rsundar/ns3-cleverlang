@@ -1,0 +1,263 @@
+package ns3events
+
+const NO_CONTEXT: U32 = 0xffffffffu32
+const FIRST_UID: U32 = 4u32
+const MAX_EVENTS: U64 = 0x100000000u64 - 4u64
+const MAX_TICK: U64 = 0x7fffffffffffffffu64
+const NO_SLOT: U64 = 0xffffffffffffffffu64
+
+// A handle is scoped to one simulator lifetime. Its timestamp stays readable
+// after retirement. Matching the UID prevents aliasing when a slot is reused.
+data EventId(val uid: U32, val slot: U64 = 0xffffffffffffffffu64, val tick: U64 = 0u64)
+enum Status { Pending, Canceled, Retired }
+enum EventKind { Ordinary, StopRequest, Finalizer }
+data Submission(val context: U32, val delay: U64, val label: U32)
+data Entry(val uid: U32, val tick: U64, val context: U32, val label: U32,
+           val kind: EventKind, val status: Status, val position: U64,
+           val prevFinal: U64, val nextFinal: U64)
+data Simulation(val now: U64, val context: U32, val processed: U64,
+                val stopped: Bool, val closed: Bool, val events: Buf<Entry>,
+                val future: Buf<U64>, val inbox: Buf<Submission>, val lastStop: EventId,
+                val registered: U64, val free: Buf<U64>, val firstFinal: U64, val lastFinal: U64)
+
+fun simulation(): Simulation =
+  Simulation(0u64, NO_CONTEXT, 0u64, false, false, Buf<Entry>(), Buf<U64>(),
+             Buf<Submission>(), EventId(0u32), 0u64, Buf<U64>(), NO_SLOT, NO_SLOT)
+
+fun precedes(t: U64, uid: U32, otherTime: U64, otherUid: U32): Bool =
+  t < otherTime || (t == otherTime && uid < otherUid)
+
+fun handleAt(s: &Simulation, slot: U64): EventId =
+  EventId(s.events[slot].uid, slot, s.events[slot].tick)
+
+private fun matches(s: &Simulation, id: EventId): Bool =
+  id.slot < s.events.len && s.events[id.slot].uid == id.uid
+
+fun isPending(s: &Simulation, id: EventId): Bool =
+  matches(s, id) && s.events[id.slot].status == Status.Pending
+
+private fun earlier(s: &Simulation, a: U64, b: U64): Bool =
+  precedes(s.events[a].tick, s.events[a].uid, s.events[b].tick, s.events[b].uid)
+
+// The heap stores slots. Each queued slot points back to its current heap index.
+private fun place(s: &mut Simulation, pos: U64, slot: U64) {
+  s.future[pos] = slot
+  s.events[slot].position = pos
+}
+
+private fun siftUp(s: &mut Simulation, start: U64, slot: U64) {
+  var pos = start
+  while (pos > 0u64) decreases (pos) {
+    val parent = (pos - 1u64) / 2u64
+    val peer = s.future[parent]
+    if (!earlier(s, slot, peer)) { break }
+    place(s, pos, peer)
+    pos = parent
+  }
+  place(s, pos, slot)
+}
+
+private fun siftDown(s: &mut Simulation, start: U64, slot: U64) {
+  var pos = start
+  while (pos < s.future.len / 2u64) decreases (s.future.len - pos) {
+    var child = pos * 2u64 + 1u64
+    val right = child + 1u64
+    if (right < s.future.len && earlier(s, s.future[right], s.future[child])) { child = right }
+    val peer = s.future[child]
+    if (!earlier(s, peer, slot)) { break }
+    place(s, pos, peer)
+    pos = child
+  }
+  place(s, pos, slot)
+}
+
+private fun unlink(s: &mut Simulation, pos: U64): U64 requires pos < s.future.len {
+  val slot = s.future[pos]
+  val last = s.future.len - 1u64
+  val replacement = s.future[last]
+  s.future.truncate(last)
+  s.events[slot].position = NO_SLOT
+  if (pos < last) {
+    if (pos > 0u64 && earlier(s, replacement, s.future[(pos - 1u64) / 2u64])) {
+      siftUp(s, pos, replacement)
+    } else { siftDown(s, pos, replacement) }
+  }
+  slot
+}
+
+fun nextSlot(s: &Simulation): U64 =
+  if (s.future.len == 0u64) { s.events.len } else { s.future[0u64] }
+
+fun popNext(s: &mut Simulation): U64 requires s.future.len > 0u64 = unlink(s, 0u64)
+
+// Transfer the heap into fresh scheduler storage. Keeping the same layout
+// preserves every slot's heap index, including canceled entries awaiting dispatch.
+fun replaceScheduler(s: &mut Simulation) {
+  var replacement = Buf<U64>()
+  for (i in 0u64 until s.future.len) { replacement.push(s.future[i]) }
+  s.future = replacement
+}
+
+private fun enqueue(s: &mut Simulation, delay: U64, context: U32, label: U32, kind: EventKind): EventId
+  requires !s.closed && delay <= MAX_TICK - s.now && s.registered < MAX_EVENTS
+{
+  val uid = (s.registered + FIRST_UID.toU64()).truncU32()
+  val entry = Entry(uid, s.now + delay, context, label, kind, Status.Pending, NO_SLOT, NO_SLOT, NO_SLOT)
+  var slot = s.events.len
+  if (s.free.len == 0u64) { s.events.push(entry) }
+  else {
+    val end = s.free.len - 1u64
+    slot = s.free[end]
+    s.free.truncate(end)
+    s.events[slot] = entry
+  }
+  s.registered = s.registered + 1u64
+  val id = handleAt(s, slot)
+  if (kind == EventKind.Finalizer) {
+    val tail = s.lastFinal
+    s.events[slot].prevFinal = tail
+    if (tail == NO_SLOT) { s.firstFinal = slot } else { s.events[tail].nextFinal = slot }
+    s.lastFinal = slot
+  } else {
+    val pos = s.future.len
+    s.future.push(slot)
+    siftUp(s, pos, slot)
+  }
+  id
+}
+
+fun schedule(s: &mut Simulation, delay: U64, label: U32): EventId {
+  val context = s.context
+  enqueue(s, delay, context, label, EventKind.Ordinary)
+}
+
+fun scheduleWithContext(s: &mut Simulation, context: U32, delay: U64, label: U32) {
+  enqueue(s, delay, context, label, EventKind.Ordinary)
+}
+
+fun scheduleNow(s: &mut Simulation, label: U32): EventId = schedule(s, 0u64, label)
+fun scheduleDestroy(s: &mut Simulation, label: U32): EventId =
+  enqueue(s, 0u64, NO_CONTEXT, label, EventKind.Finalizer)
+
+fun cancel(s: &mut Simulation, id: EventId) {
+  if (isPending(s, id)) { s.events[id.slot].status = Status.Canceled }
+}
+
+private fun retire(s: &mut Simulation, slot: U64) {
+  s.events[slot].status = Status.Retired
+  s.free.push(slot)
+}
+
+// Destroy uses a separate FIFO. Unlink before invoking a finalizer so callbacks
+// can remove peers or append new finalizers, even if they reuse the current slot.
+private fun unlinkFinal(s: &mut Simulation, slot: U64) {
+  val prev = s.events[slot].prevFinal
+  val next = s.events[slot].nextFinal
+  if (prev == NO_SLOT) { s.firstFinal = next } else { s.events[prev].nextFinal = next }
+  if (next == NO_SLOT) { s.lastFinal = prev } else { s.events[next].prevFinal = prev }
+}
+
+fun remove(s: &mut Simulation, id: EventId) {
+  if (!matches(s, id)) { return }
+  val e = s.events[id.slot]
+  if (e.status == Status.Retired) { return }
+  if (e.kind == EventKind.Finalizer) { unlinkFinal(s, id.slot) }
+  else {
+    if (e.status == Status.Canceled || e.position == NO_SLOT) { return }
+    unlink(s, e.position)
+  }
+  retire(s, id.slot)
+}
+
+fun stop(s: &mut Simulation) { s.stopped = true }
+
+fun stopAfter(s: &mut Simulation, delay: U64): EventId {
+  val context = s.context
+  val id = enqueue(s, delay, context, 0u32, EventKind.StopRequest)
+  s.lastStop = id
+  id
+}
+
+fun finished(s: &Simulation): Bool = s.stopped || s.future.len == 0u64
+
+fun delayLeft(s: &Simulation, id: EventId): U64 =
+  if (isPending(s, id) && id.tick > s.now) { id.tick - s.now } else { 0u64 }
+
+// Called by the simulator owner with a serialized producer request. Absolute
+// time and UID are assigned together when that owner admits the request.
+fun submitFromWorker(s: &mut Simulation, worker: U32, delay: U64, label: U32) requires !s.closed {
+  s.inbox.push(Submission(worker, delay, label))
+}
+
+fun admitInbox(s: &mut Simulation) {
+  for (i in 0u64 until s.inbox.len) {
+    val r = s.inbox[i]
+    scheduleWithContext(s, r.context, r.delay, r.label)
+  }
+  s.inbox.truncate(0u64)
+}
+
+fun enterEvent(s: &mut Simulation, slot: U64): Entry {
+  val e = s.events[slot]
+  retire(s, slot)
+  s.now = e.tick
+  s.context = e.context
+  s.processed = s.processed + 1u64
+  e
+}
+
+fun invokeEvent(s: &mut Simulation, id: EventId, e: Entry,
+                notify: (&mut Simulation, EventId, U32) -> Unit) {
+  if (e.status != Status.Pending) { return }
+  if (e.kind == EventKind.StopRequest) { stop(s) }
+  else { notify(s, id, e.label) }
+}
+
+// The hook observes a dequeued event before the engine installs its clock and
+// context. The callback sees the installed state and may schedule more work.
+fun dispatchWithHook(s: &mut Simulation, before: (&Simulation, EventId) -> Unit,
+                     notify: (&mut Simulation, EventId, U32) -> Unit)
+  requires !s.closed && s.future.len > 0u64
+{
+  val slot = popNext(s)
+  val id = handleAt(s, slot)
+  before(s, id)
+  val e = enterEvent(s, slot)
+  invokeEvent(s, id, e, notify)
+}
+
+fun dispatchNext(s: &mut Simulation, notify: (&mut Simulation, EventId, U32) -> Unit) {
+  dispatchWithHook(s, { sim, id -> }, notify)
+}
+
+fun runWithHook(s: &mut Simulation, before: (&Simulation, EventId) -> Unit,
+                notify: (&mut Simulation, EventId, U32) -> Unit) requires !s.closed {
+  s.stopped = false
+  admitInbox(s)
+  while (!finished(s)) decreases (MAX_EVENTS - s.processed) {
+    dispatchWithHook(s, before, notify)
+    admitInbox(s)
+  }
+}
+
+fun run(s: &mut Simulation, notify: (&mut Simulation, EventId, U32) -> Unit) {
+  runWithHook(s, { sim, id -> }, notify)
+}
+
+fun destroy(s: &mut Simulation, notify: (&mut Simulation, EventId, U32) -> Unit) {
+  var visited = 0u64
+  while (s.firstFinal != NO_SLOT) decreases (MAX_EVENTS - visited) {
+    val slot = s.firstFinal
+    val id = handleAt(s, slot)
+    val e = s.events[slot]
+    unlinkFinal(s, slot)
+    retire(s, slot)
+    if (e.status == Status.Pending) { notify(s, id, e.label) }
+    visited = visited + 1u64
+  }
+  s.future = Buf<U64>()
+  s.inbox = Buf<Submission>()
+  s.events = Buf<Entry>()
+  s.free = Buf<U64>()
+  s.closed = true
+}

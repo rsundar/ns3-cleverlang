@@ -1,218 +1,8 @@
-// Executable acceptance model of ns-3's core event lifecycles at 7153eeda6.
-// Run from the repository root: clever test acceptance/event_model.clvr
-// Check the bit-vector laws: clever prove acceptance/event_model.clvr
-// A label identifies work for the scenario callback. Handles belong to one run
-// lifecycle and are never reused in it. The ledger favors inspection over speed.
+package eventcontract
 
-const NO_CONTEXT: U32 = 0xffffffffu32
-// Ordinary and destroy registrations share the serial counter, starting at 4.
-const FIRST_UID: U32 = 4u32
-const MAX_EVENTS: U64 = 0x100000000u64 - 4u64
-const MAX_TICK: U64 = 0x7fffffffffffffffu64
+import ns3events.*
 
-data EventId(val uid: U32)
-enum Status { Pending, Canceled, Retired }
-enum EventKind { Ordinary, StopRequest, Finalizer }
-data Submission(val context: U32, val delay: U64, val label: U32)
-data Entry(val tick: U64, val context: U32, val label: U32,
-           val kind: EventKind, val status: Status)
-data Simulation(val now: U64, val context: U32, val processed: U64,
-                val stopped: Bool, val closed: Bool, val events: Buf<Entry>,
-                val future: Buf<U64>, val inbox: Buf<Submission>, val lastStop: EventId)
-
-fun simulation(): Simulation =
-  Simulation(0u64, NO_CONTEXT, 0u64, false, false, Buf<Entry>(),
-             Buf<U64>(), Buf<Submission>(), EventId(0u32))
-
-// Slot zero corresponds to ns-3's first ordinary UID (4). Destroy registrations
-// consume a slot too. Their handle is opaque; ns-3 uses a separate destroy list.
-fun idAt(slot: U64): EventId requires slot < MAX_EVENTS =
-  EventId((slot + FIRST_UID.toU64()).truncU32())
-
-fun precedes(t: U64, uid: U32, otherTime: U64, otherUid: U32): Bool =
-  t < otherTime || (t == otherTime && uid < otherUid)
-
-fun registerKind(s: &mut Simulation, delay: U64, context: U32, label: U32, kind: EventKind): EventId
-  requires !s.closed && delay <= MAX_TICK - s.now && s.events.len < MAX_EVENTS
-{
-  val id = idAt(s.events.len)
-  if (kind != EventKind.Finalizer) { s.future.push(s.events.len) }
-  s.events.push(Entry(s.now + delay, context, label, kind, Status.Pending))
-  id
-}
-
-fun register(s: &mut Simulation, delay: U64, context: U32, label: U32, teardown: Bool): EventId =
-  registerKind(s, delay, context, label, if (teardown) { EventKind.Finalizer } else { EventKind.Ordinary })
-
-fun schedule(s: &mut Simulation, delay: U64, label: U32): EventId {
-  val context = s.context
-  register(s, delay, context, label, false)
-}
-
-fun scheduleNow(s: &mut Simulation, label: U32): EventId = schedule(s, 0u64, label)
-
-fun scheduleWithContext(s: &mut Simulation, context: U32, delay: U64, label: U32) {
-  register(s, delay, context, label, false)
-}
-
-fun scheduleDestroy(s: &mut Simulation, label: U32): EventId =
-  register(s, 0u64, NO_CONTEXT, label, true)
-
-fun isPending(s: &Simulation, id: EventId): Bool {
-  if (id.uid < FIRST_UID) { return false }
-  val i = (id.uid - FIRST_UID).toU64()
-  i < s.events.len && s.events[i].status == Status.Pending
-}
-
-fun cancel(s: &mut Simulation, id: EventId) {
-  if (isPending(s, id)) { s.events[(id.uid - FIRST_UID).toU64()].status = Status.Canceled }
-}
-
-fun takeFuture(entries: &mut Buf<U64>, pos: U64): U64 requires pos < entries.len {
-  val slot = entries[pos]
-  val last = entries.len - 1u64
-  entries[pos] = entries[last]
-  entries.truncate(last)
-  slot
-}
-
-fun remove(s: &mut Simulation, id: EventId) {
-  if (id.uid < FIRST_UID) { return }
-  val slot = (id.uid - FIRST_UID).toU64()
-  if (slot >= s.events.len) { return }
-  if (s.events[slot].kind == EventKind.Finalizer) {
-    s.events[slot].status = Status.Retired
-    return
-  }
-  if (!isPending(s, id)) { return }
-  for (i in 0u64 until s.future.len) {
-    if (s.future[i] == slot) {
-      takeFuture(s.future, i)
-      s.events[slot].status = Status.Retired
-      return
-    }
-  }
-}
-
-fun earliestPosition(s: &Simulation): U64 requires s.future.len > 0u64 {
-  var best = 0u64
-  for (i in 1u64 until s.future.len) {
-    val a = s.future[i]
-    val b = s.future[best]
-    if (precedes(s.events[a].tick, idAt(a).uid, s.events[b].tick, idAt(b).uid)) { best = i }
-  }
-  best
-}
-
-fun nextSlot(s: &Simulation): U64 =
-  if (s.future.len == 0u64) { s.events.len } else { s.future[earliestPosition(s)] }
-
-// Model SetScheduler's remove-next/insert transfer. Handles name ledger slots
-// and remain valid as the backing future-event set changes storage order.
-fun replaceScheduler(s: &mut Simulation) {
-  var replacement = Buf<U64>()
-  while (s.future.len > 0u64) decreases (s.future.len) {
-    val pos = earliestPosition(s)
-    replacement.push(takeFuture(s.future, pos))
-  }
-  s.future = replacement
-}
-
-fun stop(s: &mut Simulation) { s.stopped = true }
-
-fun stopAfter(s: &mut Simulation, delay: U64): EventId {
-  val context = s.context
-  val id = registerKind(s, delay, context, 0u32, EventKind.StopRequest)
-  s.lastStop = id
-  id
-}
-
-fun finished(s: &Simulation): Bool = s.stopped || s.future.len == 0u64
-
-// For ordinary events, including delayed Stop.
-fun delayLeft(s: &Simulation, id: EventId): U64 {
-  if (!isPending(s, id)) { return 0u64 }
-  val e = s.events[(id.uid - FIRST_UID).toU64()]
-  if (e.tick <= s.now) { 0u64 } else { e.tick - s.now }
-}
-
-// DefaultSimulatorImpl's foreign-thread handoff. A submission has no ordinary
-// queue position, UID, or absolute timestamp until the main thread admits it.
-fun submitFromWorker(s: &mut Simulation, worker: U32, delay: U64, label: U32)
-  requires !s.closed
-{
-  s.inbox.push(Submission(worker, delay, label))
-}
-
-fun admitInbox(s: &mut Simulation) {
-  for (i in 0u64 until s.inbox.len) {
-    val r = s.inbox[i]
-    scheduleWithContext(s, r.context, r.delay, r.label)
-  }
-  s.inbox.truncate(0u64)
-}
-
-// Removal, state installation, and callback invocation are distinct boundaries.
-// At the pre-event hook the new entry has left the scheduler; Now and context
-// still describe the preceding event. Canceled entries cross these boundaries too.
-fun popNext(s: &mut Simulation): U64 requires s.future.len > 0u64 {
-  val pos = earliestPosition(s)
-  takeFuture(s.future, pos)
-}
-
-fun enterEvent(s: &mut Simulation, i: U64): Entry {
-  val e = s.events[i]
-  s.events[i].status = Status.Retired
-  s.now = e.tick
-  s.context = e.context
-  s.processed = s.processed + 1u64
-  e
-}
-
-fun invokeEvent(s: &mut Simulation, id: EventId, e: Entry,
-                notify: (&mut Simulation, EventId, U32) -> Unit) {
-  if (e.status == Status.Pending) {
-    if (e.kind == EventKind.StopRequest) { stop(s) }
-    else { notify(s, id, e.label) }
-  }
-}
-
-fun dispatchNext(s: &mut Simulation, notify: (&mut Simulation, EventId, U32) -> Unit)
-  requires !s.closed && s.future.len > 0u64
-{
-  val i = popNext(s)
-  val e = enterEvent(s, i)
-  invokeEvent(s, idAt(i), e, notify)
-}
-
-fun run(s: &mut Simulation, notify: (&mut Simulation, EventId, U32) -> Unit)
-  requires !s.closed
-{
-  admitInbox(s)
-  s.stopped = false
-  while (!finished(s)) decreases (MAX_EVENTS - s.processed) {
-    dispatchNext(s, notify)
-    admitInbox(s)
-  }
-}
-
-// Destroy callbacks run FIFO, including callbacks appended during teardown.
-// They see the last ordinary event's time/context and do not advance its count.
-fun destroy(s: &mut Simulation, notify: (&mut Simulation, EventId, U32) -> Unit) {
-  var i = 0u64
-  while (i < s.events.len) decreases (MAX_EVENTS - i) {
-    val e = s.events[i]
-    if (e.kind == EventKind.Finalizer && e.status == Status.Pending) {
-      s.events[i].status = Status.Retired
-      notify(s, idAt(i), e.label)
-    }
-    i = i + 1u64
-  }
-  s.future.truncate(0u64)
-  s.inbox.truncate(0u64)
-  s.events.truncate(0u64)
-  s.closed = true
-}
+// Shared acceptance contract for the reference model and the runtime.
 
 // The ordering predicate is shared by dispatch and these bit-vector proofs.
 law earlier_tick_wins(t: U64, u: U32, v: U64, w: U32):
@@ -730,52 +520,9 @@ test "worker shutdown and late acknowledgments under both admission orders" {
   }
 }
 
-// RealtimeSimulatorImpl's clock is a normalized wall-clock INPUT to this model.
-// Polling after a producer signal reselects the current head. Hard-limit failure
-// is observed as a terminal outcome instead of aborting the acceptance runner.
-enum Pace { Idle, EmptyWait, TimedWait, Due, Halted, MissedLimit }
-data Pacer(val phase: Pace, val hard: Bool, val limit: U64)
-
-fun startPacer(s: &mut Simulation, p: &mut Pacer)
-  requires !s.closed && (p.phase == Pace.Idle || p.phase == Pace.Halted)
-{
-  s.stopped = false
-  p.phase = Pace.EmptyWait
-}
-
-fun pacedPoll(s: &Simulation, p: &mut Pacer, wall: U64) {
-  if (p.phase == Pace.Idle || p.phase == Pace.Halted || p.phase == Pace.MissedLimit) { return }
-  if (s.stopped) { p.phase = Pace.Halted; return }
-  if (s.future.len == 0u64) { p.phase = Pace.EmptyWait; return }
-  val tick = s.events[nextSlot(s)].tick
-  p.phase = if (tick > wall) { Pace.TimedWait } else { Pace.Due }
-}
-
-fun clockDistance(a: U64, b: U64): U64 = if (a >= b) { a - b } else { b - a }
-
 law jitter_is_symmetric(a: U64, b: U64):
   clockDistance(a, b) == clockDistance(b, a)
   proof by bv
-
-// A second clock observation after synchronization measures absolute jitter.
-fun pacedDispatch(s: &mut Simulation, p: &mut Pacer, finalWall: U64,
-                  notify: (&mut Simulation, EventId, U32) -> Unit) requires p.phase == Pace.Due {
-  val i = popNext(s)
-  val e = enterEvent(s, i)
-  if (p.hard && clockDistance(finalWall, e.tick) > p.limit) { p.phase = Pace.MissedLimit; return }
-  invokeEvent(s, idAt(i), e, notify)
-  pacedPoll(s, p, finalWall)
-}
-
-// Foreign thread only. The target must fit signed simulation time and be at
-// or after the current simulated tick, as required by ScheduleWithContext.
-fun pacedSubmit(s: &mut Simulation, p: &Pacer, wall: U64, context: U32, delay: U64, label: U32)
-  requires !s.closed && p.phase != Pace.MissedLimit
-{
-  val running = p.phase == Pace.EmptyWait || p.phase == Pace.TimedWait || p.phase == Pace.Due
-  val base = if (running) { wall } else { s.now }
-  scheduleWithContext(s, context, base + delay - s.now, label)
-}
 
 test "realtime empty wait, signal, earlier head, exact deadline, stop and restart" {
   var s = simulation()
@@ -816,43 +563,6 @@ test "realtime jitter above the limit is terminal only in hard-limit mode" {
 }
 
 
-// EventGarbageCollector's cleanup scans timestamp order up to the first pending
-// handle. A canceled later event can remain tracked until that prefix expires.
-data Tracker(val ids: Buf<EventId>, val threshold: U64, val closed: Bool)
-fun tracker(): Tracker = Tracker(Buf<EventId>(), 8u64, false)
-fun grownThreshold(n: U64): U64 = n + if (n < 128u64) { n } else { 128u64 }
-
-fun track(s: &Simulation, g: &mut Tracker, id: EventId) requires !g.closed {
-  val tick = s.events[(id.uid - FIRST_UID).toU64()].tick
-  var i = g.ids.len
-  g.ids.push(id)
-  while (i > 0u64) decreases (i) {
-    val prev = g.ids[i - 1u64]
-    if (s.events[(prev.uid - FIRST_UID).toU64()].tick <= tick) { break }
-    g.ids[i] = prev
-    i = i - 1u64
-  }
-  g.ids[i] = id
-  if (g.ids.len < g.threshold) { return }
-  var skip = 0u64
-  while (skip < g.ids.len && !isPending(s, g.ids[skip])) decreases (g.ids.len - skip) {
-    skip = skip + 1u64
-  }
-  if (skip > 0u64) {
-    val left = g.ids.len - skip
-    for (j in 0u64 until left) { g.ids[j] = g.ids[j + skip] }
-    g.ids.truncate(left)
-  }
-  while (g.threshold > g.ids.len) decreases (g.threshold) { g.threshold = g.threshold / 2u64 }
-  g.threshold = grownThreshold(g.threshold)
-}
-
-fun closeTracker(s: &mut Simulation, g: &mut Tracker) {
-  for (i in 0u64 until g.ids.len) { cancel(s, g.ids[i]) }
-  g.ids.truncate(0u64)
-  g.closed = true
-}
-
 test "collector shrinks an expired prefix, retains holes, and cancels only tracked work" {
   var s = simulation()
   var g = tracker()
@@ -875,48 +585,6 @@ test "collector shrinks an expired prefix, retains holes, and cancels only track
   run(s) { sim, id, label -> delivered = delivered + 1u32 }
   check(delivered == 1u32 && s.processed == 9u64)
   check(grownThreshold(64u64) == 128u64 && grownThreshold(256u64) == 384u64)
-}
-
-enum TimerPolicy { Check, Cancel, Remove }
-enum TimerPhase { Expired, Running, Suspended }
-data VirtualTimer(val policy: TimerPolicy, val label: U32, val id: EventId,
-                  val suspended: Bool, val remaining: U64)
-
-fun timer(policy: TimerPolicy, label: U32): VirtualTimer =
-  VirtualTimer(policy, label, EventId(0u32), false, 0u64)
-fun timerPhase(s: &Simulation, t: &VirtualTimer): TimerPhase =
-  if (t.suspended) { TimerPhase.Suspended }
-  else if (isPending(s, t.id)) { TimerPhase.Running } else { TimerPhase.Expired }
-fun timerDelayLeft(s: &Simulation, t: &VirtualTimer): U64 =
-  if (t.suspended) { t.remaining } else { delayLeft(s, t.id) }
-
-fun armTimer(s: &mut Simulation, t: &mut VirtualTimer, delay: U64): Bool {
-  if (isPending(s, t.id)) { return false }
-  t.id = schedule(s, delay, t.label)
-  true
-}
-
-fun applyTimerPolicy(s: &mut Simulation, t: &VirtualTimer) {
-  if (t.policy == TimerPolicy.Cancel) { cancel(s, t.id) }
-  if (t.policy == TimerPolicy.Remove) { remove(s, t.id) }
-}
-
-fun suspendTimer(s: &mut Simulation, t: &mut VirtualTimer) requires timerPhase(s, t) == TimerPhase.Running {
-  t.remaining = delayLeft(s, t.id)
-  applyTimerPolicy(s, t)
-  t.suspended = true
-}
-
-fun resumeTimer(s: &mut Simulation, t: &mut VirtualTimer) requires t.suspended {
-  t.id = schedule(s, t.remaining, t.label)
-  t.suspended = false
-}
-
-// A false result represents the fatal CHECK_ON_DESTROY diagnostic.
-fun closeTimer(s: &mut Simulation, t: &VirtualTimer): Bool {
-  if (t.policy == TimerPolicy.Check && isPending(s, t.id)) { return false }
-  applyTimerPolicy(s, t)
-  true
 }
 
 test "ns-3 TimerStateTestCase: arm, suspend, resume and cancel before dispatch" {
@@ -967,20 +635,6 @@ test "timer suspend freezes the remainder; policy controls the original queue en
   }
 }
 
-// Watchdog::Ping extends one logical deadline. Its queued check keeps the old
-// time until it runs, at which point it either fires or schedules the remainder.
-data Watch(val end: U64, val checkId: EventId)
-fun ping(s: &mut Simulation, w: &mut Watch, delay: U64, label: U32) {
-  val proposed = s.now + delay
-  if (proposed > w.end) { w.end = proposed }
-  if (!isPending(s, w.checkId)) { w.checkId = schedule(s, w.end - s.now, label) }
-}
-fun watchdogDue(s: &mut Simulation, w: &mut Watch, label: U32): Bool {
-  if (s.now == w.end) { return true }
-  w.checkId = schedule(s, w.end - s.now, label)
-  false
-}
-
 test "watchdog stale checks rearm at the latest deadline; shorter pings cannot pull it forward" {
   var s = simulation()
   var w = Watch(0u64, EventId(0u32))
@@ -1004,57 +658,9 @@ test "watchdog stale checks rearm at the latest deadline; shorter pings cannot p
   check(fires.len == 1u64)
 }
 
-// Trickle's two events are independent. Sampled intervals and offsets are
-// supplied as ticks, including the rounded upper endpoint (interval fires first).
-data Trickle(val minimum: U64, val maximum: U64, val redundancy: U16,
-             val interval: U64, val count: U16, val boundary: EventId, val transmit: EventId)
-
-fun trickle(minimum: U64, maximum: U64, k: U16): Trickle =
-  Trickle(minimum, maximum, k, 0u64, 0u16, EventId(0u32), EventId(0u32))
-
-fun openInterval(s: &mut Simulation, t: &mut Trickle, interval: U64, offset: U64)
-  requires interval >= t.minimum && interval <= t.maximum && offset <= interval && offset >= interval / 2u64
-{
-  t.interval = interval
-  t.count = 0u16
-  t.boundary = schedule(s, interval, 1u32)
-  t.transmit = schedule(s, offset, 2u32)
-}
-
-fun stopTrickle(s: &mut Simulation, t: &mut Trickle) {
-  cancel(s, t.boundary)
-  cancel(s, t.transmit)
-  t.interval = t.minimum
-  t.count = 0u16
-}
-fun resetTrickle(s: &mut Simulation, t: &mut Trickle, offset: U64) {
-  stopTrickle(s, t)
-  val minimum = t.minimum
-  openInterval(s, t, minimum, offset)
-}
-fun inconsistent(s: &mut Simulation, t: &mut Trickle, offset: U64) {
-  if (t.interval > t.minimum) { resetTrickle(s, t, offset) }
-}
-fun consistent(t: &mut Trickle) { t.count = t.count +% 1u16 }
-fun transmitAllowed(t: &Trickle): Bool = t.redundancy == 0u16 || t.count < t.redundancy
-
-fun doubledInterval(interval: U64, maximum: U64): U64 =
-  if (interval > maximum / 2u64) { maximum } else { interval * 2u64 }
-
 law interval_growth_stays_in_range(i: U64, cap: U64):
   i > cap || (i <= doubledInterval(i, cap) && doubledInterval(i, cap) <= cap)
   proof by bv
-
-fun rollInterval(s: &mut Simulation, t: &mut Trickle, nextOffset: U64,
-                 deliver: (&mut Simulation, &mut Trickle) -> Unit) {
-  val outstanding = isPending(s, t.transmit)
-  if (outstanding) {
-    cancel(s, t.transmit)
-    if (transmitAllowed(t)) { deliver(s, t) }
-  }
-  val next = doubledInterval(t.interval, t.maximum)
-  openInterval(s, t, next, nextOffset)
-}
 
 test "Trickle closes tied transmissions under the old counter, doubles, caps and stops" {
   for (mode in 0u32 until 2u32) {
@@ -1108,7 +714,7 @@ test "pre-event hook sees the old clock and context; invocation sees the new one
   scheduleWithContext(s, 8u32, 6u64, 2u32)
   dispatchNext(s) { sim, id, label -> cancel(sim, id) }
   val slot = popNext(s)
-  val id = idAt(slot)
+  val id = handleAt(s, slot)
   check(s.future.len == 0u64 && s.now == 4u64 && s.context == 7u32 && s.processed == 1u64)
   check(isPending(s, id))
   val e = enterEvent(s, slot)
@@ -1185,35 +791,6 @@ test "Trickle steady-state delivery spans half to one-and-a-half maximum interva
   check(times[1u64] - times[0u64] == 24u64 && times[2u64] - times[1u64] == 8u64)
 }
 
-
-// The facade keeps its implementation installed while destroy callbacks run.
-// Destroy and handle queries can inspect an empty facade without creating it.
-enum FacadePhase { Vacant, Live, Finalizing }
-data Facade(val phase: FacadePhase, val engine: Simulation)
-
-fun install(f: &mut Facade): Bool {
-  if (f.phase != FacadePhase.Vacant) { return false }
-  f.engine = simulation()
-  f.phase = FacadePhase.Live
-  true
-}
-
-fun facadeNow(f: &mut Facade): U64 {
-  if (f.phase == FacadePhase.Vacant) { install(f) }
-  f.engine.now
-}
-
-fun facadePending(f: &Facade, id: EventId): Bool =
-  f.phase != FacadePhase.Vacant && isPending(f.engine, id)
-
-fun closeFacade(f: &mut Facade, notify: (&mut Simulation, EventId, U32) -> Unit)
-  requires f.phase != FacadePhase.Finalizing
-{
-  if (f.phase == FacadePhase.Vacant) { return }
-  f.phase = FacadePhase.Finalizing
-  destroy(f.engine, notify)
-  f.phase = FacadePhase.Vacant
-}
 
 test "facade handles empty teardown, lazy construction and a fresh lifetime after finalizers" {
   var f = Facade(FacadePhase.Vacant, simulation())
