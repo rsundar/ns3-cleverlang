@@ -1,0 +1,5 @@
+[package]
+name = "eventbench"
+
+[deps]
+ns3events = { path = ".." }

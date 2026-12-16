@@ -1,0 +1,6 @@
+[package]
+name = "syncmodel"
+
+[deps]
+ns3events = { path = "../.." }
+eventruntime = { path = "../../runtime" }

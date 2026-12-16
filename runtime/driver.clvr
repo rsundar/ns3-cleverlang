@@ -1,0 +1,164 @@
+package eventruntime
+
+import ns3events.*
+
+// Native program budget, charged on demand including temporary growth copies.
+@limits(heap = 2048 MiB)
+
+// This function runs under the host mutex. Selecting DISPATCH commits the
+// current head before the next publisher can sample its submission clock.
+const CLOSED: U32 = 0u32
+const TAKE: U32 = 1u32
+const DISPATCH: U32 = 2u32
+const PARK: U32 = 3u32
+const TIMED: U32 = 4u32
+const EMPTY: U64 = 0xffffffffffffffffu64
+
+export fun ns3Decide(closed: Bool, paused: Bool, realtime: Bool, admitted: Bool,
+                     head: U64, incoming: U64, wall: U64): U32 =
+  if (closed) { CLOSED }
+  else if (paused) { PARK }
+  else if (head == EMPTY) { if (incoming == EMPTY) { PARK } else { TAKE } }
+  else if (incoming != EMPTY && (!admitted || (realtime && incoming < head))) { TAKE }
+  else if (realtime && head > wall) { if (incoming == EMPTY) { TIMED } else { TAKE } }
+  else { DISPATCH }
+
+export fun ns3Target(base: U64, delay: U64): U64 =
+  if (base > MAX_TICK || delay > MAX_TICK - base) { EMPTY } else { base + delay }
+
+// Buf doubles on growth and charges both allocations until the copy ends.
+// Three buffers of 16-byte keys cost at most 48n bytes at capacity n.
+// One growing from n to 2n while the other two are already at 2n needs
+// at most 16 * (3n + 2n + 2n) = 112n bytes, plus buffer headers.
+const QUEUE_BUDGET: U64 = 2147483648u64 - 4096u64
+export fun ns3Capacity(reserve: U32): U64 {
+  if (reserve.toU64() > QUEUE_BUDGET / 48u64) { return 0u64 }
+  var count = if (reserve == 0u32) { 1u64 } else { reserve.toU64() }
+  while (count <= QUEUE_BUDGET / 112u64) decreases (QUEUE_BUDGET - count) {
+    count = count * 2u64
+  }
+  count
+}
+
+// Replayable model of the native wait boundary. A TAKE grant carries
+// the target tick and the owner-only binding index.
+data Grant(val choice: U32, val tick: U64, val label: U32)
+data Tape(val next: Grant, val consumed: Bool, val current: Grant)
+fun Tape.waitNext(&mut this, port: U64, head: U64, index: U32, now: U64, admitted: Bool): U32 {
+  if (this.consumed) { return CLOSED }
+  this.current = this.next
+  this.consumed = true
+  this.current.choice
+}
+fun Tape.tick(&mut this, port: U64): U64 = this.current.tick
+fun Tape.finalClock(&mut this, port: U64): U64 = this.current.tick
+fun Tape.label(&mut this, port: U64): U32 = this.current.label
+fun Tape.deliver(&mut this, port: U64, time: U64, label: U32) {}
+
+cap class Driver models Tape {
+  extern fun waitNext(&mut this, port: U64, head: U64, index: U32, now: U64, admitted: Bool): U32 = "ns3_wait_next"
+  extern fun tick(&mut this, port: U64): U64 = "ns3_grant_tick"
+  extern fun finalClock(&mut this, port: U64): U64 = "ns3_final_clock"
+  extern fun label(&mut this, port: U64): U32 = "ns3_grant_label"
+  extern fun deliver(&mut this, port: U64, time: U64, label: U32) = "ns3_deliver"
+}
+
+// The native boundary exposes no per-event handles. Keep only the ordering
+// key and the stable index of the host's callback binding.
+// Once a FIFO prefix has been consumed, append to the second buffer.
+// Rotate only when the front drains. Each buffer holds at most the peak
+// pending count, and neither needs to move live keys during a rotation.
+data Pending(val heap: Buf<Key>, val front: Buf<Key>, val back: Buf<Key>, val first: U64)
+
+fun pendingQueue(n: U64): Pending =
+  Pending(Buf<Key>.withCapacity(n), Buf<Key>.withCapacity(n), Buf<Key>.withCapacity(n), 0u64)
+
+fun insert(q: &mut Pending, k: Key) {
+  val tail = if (q.back.len > 0u64) { q.back[q.back.len - 1u64].tick }
+             else if (q.front.len > 0u64) { q.front[q.front.len - 1u64].tick } else { 0u64 }
+  if (k.tick >= tail) {
+    if (q.first == 0u64) { q.front.push(k) } else { q.back.push(k) }
+    return
+  }
+  var pos = q.heap.len
+  q.heap.push(k)
+  while (pos > 0u64) decreases (pos) {
+    val parent = (pos - 1u64) / FANOUT
+    val peer = q.heap[parent]
+    if (!earlier(k, peer)) { break }
+    q.heap[pos] = peer
+    pos = parent
+  }
+  q.heap[pos] = k
+}
+
+private fun popRoot(q: &mut Pending) {
+  val size = q.heap.len - 1u64
+  val k = q.heap[size]
+  q.heap.truncate(size)
+  if (size == 0u64) { return }
+  var pos = 0u64
+  while (pos * FANOUT + 1u64 < size) decreases (size - pos) {
+    val first = pos * FANOUT + 1u64
+    val child = leastChild(q.heap, first)
+    val peer = q.heap[child]
+    if (!earlier(peer, k)) { break }
+    q.heap[pos] = peer
+    pos = child
+  }
+  q.heap[pos] = k
+}
+
+fun orderedFirst(q: &Pending): Bool =
+  q.front.len > 0u64 && (q.heap.len == 0u64 || earlier(q.front[q.first], q.heap[0u64]))
+
+fun removeHead(q: &mut Pending, fifo: Bool) {
+  if (!fifo) { popRoot(q); return }
+  q.first = q.first + 1u64
+  if (q.first == q.front.len) {
+    q.front.truncate(0u64)
+    val drained = q.front.share()
+    val ready = q.back.share()
+    q.front = ready
+    q.back = drained
+    q.first = 0u64
+  }
+}
+
+// Only a committed head is removed. The mutex decision includes the due
+// check and protects pause and close. Hard mode samples again before dispatch.
+export fun ns3Drive(host: &mut Driver, port: U64, hard: Bool, limit: U64,
+                    capacity: U32): U32 {
+  val pendingLimit = ns3Capacity(capacity)
+  if (pendingLimit == 0u64) { return 2u32 }
+  var q = pendingQueue(capacity.toU64())
+  var now = 0u64
+  var registered = 0u64
+  var processed = 0u64
+  var admitted = false
+  while (processed < MAX_EVENTS) decreases (2u64 * MAX_EVENTS - registered - processed) {
+    val fifo = orderedFirst(q)
+    val head = if (fifo) { q.front[q.first] }
+               else if (q.heap.len > 0u64) { q.heap[0u64] } else { Key(EMPTY, 0u32, 0u32) }
+    val choice = host.waitNext(port, head.tick, head.slot, now, admitted)
+    if (choice == CLOSED) { return 0u32 }
+    if (choice == TAKE) {
+      val tick = host.tick(port)
+      if (registered >= MAX_EVENTS || registered - processed >= pendingLimit || tick < now || tick > MAX_TICK) {
+        return 2u32
+      }
+      val index = host.label(port)
+      insert(q, Key(tick, (registered + FIRST_UID.toU64()).truncU32(), index))
+      registered = registered + 1u64
+      admitted = true
+    } else {
+      if (hard && clockDistance(host.finalClock(port), head.tick) > limit) { return 1u32 }
+      removeHead(q, fifo)
+      now = head.tick
+      processed = processed + 1u64
+      admitted = false
+      host.deliver(port, now, head.slot)
+    }
+  }
+  2u32
+}

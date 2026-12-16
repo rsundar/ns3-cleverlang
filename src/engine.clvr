@@ -5,6 +5,7 @@ const FIRST_UID: U32 = 4u32
 const MAX_EVENTS: U64 = 0x100000000u64 - 4u64
 const MAX_TICK: U64 = 0x7fffffffffffffffu64
 const NO_SLOT: U64 = 0xffffffffffffffffu64
+const FANOUT: U64 = 8u64
 
 // A handle is scoped to one simulator lifetime. Its timestamp stays readable
 // after retirement. Matching the UID prevents aliasing when a slot is reused.
@@ -12,17 +13,35 @@ data EventId(val uid: U32, val slot: U64 = 0xffffffffffffffffu64, val tick: U64 
 enum Status { Pending, Canceled, Retired }
 enum EventKind { Ordinary, StopRequest, Finalizer }
 data Submission(val context: U32, val delay: U64, val label: U32)
-data Entry(val uid: U32, val tick: U64, val context: U32, val label: U32,
-           val kind: EventKind, val status: Status, val position: U64,
-           val prevFinal: U64, val nextFinal: U64)
+
+// Fewer than 2^32 - 1 registrations are possible in one lifetime. The last
+// 32-bit index is therefore available as a sentinel even at maximum occupancy.
+const NONE: U32 = 0xffffffffu32
+
+// The two links are shared by disjoint lifetimes. For a heap member, back
+// holds its index. For either FIFO it holds the previous slot. Retired slots
+// form a free list using next. No separate allocation is needed on retirement.
+data Entry(val tick: U64, val uid: U32, val context: U32, val label: U32,
+           val kind: EventKind, val status: Status, val ordered: Bool, val queued: Bool,
+           val back: U32, val next: U32)
+data Key(val tick: U64, val uid: U32, val slot: U32)
+data Future(val len: U64, val first: U32, val last: U32, val heap: Buf<Key>)
 data Simulation(val now: U64, val context: U32, val processed: U64,
                 val stopped: Bool, val closed: Bool, val events: Buf<Entry>,
-                val future: Buf<U64>, val inbox: Buf<Submission>, val lastStop: EventId,
-                val registered: U64, val free: Buf<U64>, val firstFinal: U64, val lastFinal: U64)
+                val future: Future, val inbox: Buf<Submission>, val lastStop: EventId,
+                val registered: U64, val freeHead: U32, val firstFinal: U32, val lastFinal: U32)
 
-fun simulation(): Simulation =
-  Simulation(0u64, NO_CONTEXT, 0u64, false, false, Buf<Entry>(), Buf<U64>(),
-             Buf<Submission>(), EventId(0u32), 0u64, Buf<U64>(), NO_SLOT, NO_SLOT)
+private fun emptyFuture(): Future = Future(0u64, NONE, NONE, Buf<Key>())
+
+// Hints are peak simultaneous slots and out-of-order keys, not lifetime totals.
+// Either buffer can still grow. Ordered workloads can leave heapKeys at zero.
+fun simulationWithCapacity(slots: U64, heapKeys: U64): Simulation
+  requires slots <= MAX_EVENTS && heapKeys <= slots =
+  Simulation(0u64, NO_CONTEXT, 0u64, false, false, Buf<Entry>.withCapacity(slots),
+             Future(0u64, NONE, NONE, Buf<Key>.withCapacity(heapKeys)),
+             Buf<Submission>(), EventId(0u32), 0u64, NONE, NONE, NONE)
+
+fun simulation(): Simulation = simulationWithCapacity(0u64, 0u64)
 
 fun precedes(t: U64, uid: U32, otherTime: U64, otherUid: U32): Bool =
   t < otherTime || (t == otherTime && uid < otherUid)
@@ -36,94 +55,155 @@ private fun matches(s: &Simulation, id: EventId): Bool =
 fun isPending(s: &Simulation, id: EventId): Bool =
   matches(s, id) && s.events[id.slot].status == Status.Pending
 
-private fun earlier(s: &Simulation, a: U64, b: U64): Bool =
-  precedes(s.events[a].tick, s.events[a].uid, s.events[b].tick, s.events[b].uid)
+// Siblings have contiguous comparison keys. Only the winner needs a write
+// to the slot table to maintain constant-time lookup by external handles.
+fun earlier(a: Key, b: Key): Bool = precedes(a.tick, a.uid, b.tick, b.uid)
 
-// The heap stores slots. Each queued slot points back to its current heap index.
-private fun place(s: &mut Simulation, pos: U64, slot: U64) {
-  s.future[pos] = slot
-  s.events[slot].position = pos
+private fun place(s: &mut Simulation, pos: U64, key: Key) {
+  s.future.heap[pos] = key
+  s.events[key.slot.toU64()].back = pos.truncU32()
 }
 
-private fun siftUp(s: &mut Simulation, start: U64, slot: U64) {
+private fun siftUp(s: &mut Simulation, start: U64, key: Key) {
   var pos = start
   while (pos > 0u64) decreases (pos) {
-    val parent = (pos - 1u64) / 2u64
-    val peer = s.future[parent]
-    if (!earlier(s, slot, peer)) { break }
+    val parent = (pos - 1u64) / FANOUT
+    val peer = s.future.heap[parent]
+    if (!earlier(key, peer)) { break }
     place(s, pos, peer)
     pos = parent
   }
-  place(s, pos, slot)
+  place(s, pos, key)
 }
 
-private fun siftDown(s: &mut Simulation, start: U64, slot: U64) {
+// Pack only for comparison. The low 32 bits carry the winning offset,
+// so a full group of eight children reduces in three independent rounds.
+// No bits are taken from the timestamp or UID.
+fun childRank(tick: U64, uid: U32, offset: U32): U128 =
+  (tick.toU128() << 64) | (uid.toU128() << 32) | offset.toU128()
+
+inline fun rankKey(k: Key, offset: U32): U128 = childRank(k.tick, k.uid, offset)
+
+inline fun minimumRank(a: U128, b: U128): U128 = if (a < b) { a } else { b }
+
+fun leastChild(h: &Buf<Key>, first: U64): U64 {
+  var best = rankKey(h[first], 0u32)
+  if (FANOUT == 8u64 && first + FANOUT <= h.len) {
+    val a = minimumRank(best, rankKey(h[first + 1u64], 1u32))
+    val b = minimumRank(rankKey(h[first + 2u64], 2u32), rankKey(h[first + 3u64], 3u32))
+    val c = minimumRank(rankKey(h[first + 4u64], 4u32), rankKey(h[first + 5u64], 5u32))
+    val d = minimumRank(rankKey(h[first + 6u64], 6u32), rankKey(h[first + 7u64], 7u32))
+    best = minimumRank(minimumRank(a, b), minimumRank(c, d))
+  } else {
+    for (i in first + 1u64 until first + FANOUT) {
+      if (i >= h.len) { break }
+      best = minimumRank(best, rankKey(h[i], (i - first).truncU32()))
+    }
+  }
+  first + best.truncU32().toU64()
+}
+
+private fun siftDown(s: &mut Simulation, start: U64, key: Key) {
   var pos = start
-  while (pos < s.future.len / 2u64) decreases (s.future.len - pos) {
-    var child = pos * 2u64 + 1u64
-    val right = child + 1u64
-    if (right < s.future.len && earlier(s, s.future[right], s.future[child])) { child = right }
-    val peer = s.future[child]
-    if (!earlier(s, peer, slot)) { break }
+  val size = s.future.heap.len
+  while (pos * FANOUT + 1u64 < size) decreases (size - pos) {
+    val first = pos * FANOUT + 1u64
+    val child = leastChild(s.future.heap, first)
+    val peer = s.future.heap[child]
+    if (!earlier(peer, key)) { break }
     place(s, pos, peer)
     pos = child
   }
-  place(s, pos, slot)
+  place(s, pos, key)
 }
 
-private fun unlink(s: &mut Simulation, pos: U64): U64 requires pos < s.future.len {
-  val slot = s.future[pos]
-  val last = s.future.len - 1u64
-  val replacement = s.future[last]
-  s.future.truncate(last)
-  s.events[slot].position = NO_SLOT
+private fun unlinkHeap(s: &mut Simulation, pos: U64) requires pos < s.future.heap.len {
+  val last = s.future.heap.len - 1u64
+  val replacement = s.future.heap[last]
+  s.future.heap.truncate(last)
   if (pos < last) {
-    if (pos > 0u64 && earlier(s, replacement, s.future[(pos - 1u64) / 2u64])) {
+    if (pos > 0u64 && earlier(replacement, s.future.heap[(pos - 1u64) / FANOUT])) {
       siftUp(s, pos, replacement)
     } else { siftDown(s, pos, replacement) }
   }
+}
+
+// Nondecreasing arrivals, including equal-tick bursts, append to a FIFO.
+// Other arrivals use the heap. Merge both heads by the full (tick, UID) key.
+fun nextSlot(s: &Simulation): U64 {
+  val first = s.future.first
+  if (s.future.heap.len == 0u64) {
+    return if (first == NONE) { s.events.len } else { first.toU64() }
+  }
+  val top = s.future.heap[0u64]
+  if (first == NONE || precedes(top.tick, top.uid, s.events[first.toU64()].tick, s.events[first.toU64()].uid)) {
+    return top.slot.toU64()
+  }
+  first.toU64()
+}
+
+private fun unlink(s: &mut Simulation, slot: U64) {
+  if (s.events[slot].ordered) {
+    val prev = s.events[slot].back
+    val next = s.events[slot].next
+    if (prev == NONE) { s.future.first = next } else { s.events[prev.toU64()].next = next }
+    if (next == NONE) { s.future.last = prev } else { s.events[next.toU64()].back = prev }
+  } else {
+    val pos = s.events[slot].back.toU64()
+    unlinkHeap(s, pos)
+  }
+  s.events[slot].queued = false
+  s.future.len = s.future.len - 1u64
+}
+
+fun popNext(s: &mut Simulation): U64 requires s.future.len > 0u64 {
+  val slot = nextSlot(s)
+  unlink(s, slot)
   slot
 }
 
-fun nextSlot(s: &Simulation): U64 =
-  if (s.future.len == 0u64) { s.events.len } else { s.future[0u64] }
-
-fun popNext(s: &mut Simulation): U64 requires s.future.len > 0u64 = unlink(s, 0u64)
-
-// Transfer the heap into fresh scheduler storage. Keeping the same layout
-// preserves every slot's heap index, including canceled entries awaiting dispatch.
+// FIFO links live in stable slots. Only the heap needs fresh storage.
 fun replaceScheduler(s: &mut Simulation) {
-  var replacement = Buf<U64>()
-  for (i in 0u64 until s.future.len) { replacement.push(s.future[i]) }
-  s.future = replacement
+  var replacement = Buf<Key>.withCapacity(s.future.heap.len)
+  for (i in 0u64 until s.future.heap.len) { replacement.push(s.future.heap[i]) }
+  s.future.heap = replacement
 }
 
 private fun enqueue(s: &mut Simulation, delay: U64, context: U32, label: U32, kind: EventKind): EventId
   requires !s.closed && delay <= MAX_TICK - s.now && s.registered < MAX_EVENTS
 {
   val uid = (s.registered + FIRST_UID.toU64()).truncU32()
-  val entry = Entry(uid, s.now + delay, context, label, kind, Status.Pending, NO_SLOT, NO_SLOT, NO_SLOT)
+  val tick = s.now + delay
+  val finalizer = kind == EventKind.Finalizer
+  val tail = if (finalizer) { s.lastFinal } else { s.future.last }
+  val ordered = finalizer || tail == NONE || s.events[tail.toU64()].tick <= tick
+  val entry = Entry(tick, uid, context, label, kind, Status.Pending, ordered, true, tail, NONE)
   var slot = s.events.len
-  if (s.free.len == 0u64) { s.events.push(entry) }
+  if (s.freeHead == NONE) { s.events.push(entry) }
   else {
-    val end = s.free.len - 1u64
-    slot = s.free[end]
-    s.free.truncate(end)
+    slot = s.freeHead.toU64()
+    s.freeHead = s.events[slot].next
     s.events[slot] = entry
   }
   s.registered = s.registered + 1u64
-  val id = handleAt(s, slot)
-  if (kind == EventKind.Finalizer) {
-    val tail = s.lastFinal
-    s.events[slot].prevFinal = tail
-    if (tail == NO_SLOT) { s.firstFinal = slot } else { s.events[tail].nextFinal = slot }
-    s.lastFinal = slot
+  val index = slot.truncU32()
+  if (ordered) {
+    if (tail != NONE) { s.events[tail.toU64()].next = index }
+    if (finalizer) {
+      if (tail == NONE) { s.firstFinal = index }
+      s.lastFinal = index
+    } else {
+      if (tail == NONE) { s.future.first = index }
+      s.future.last = index
+    }
   } else {
-    val pos = s.future.len
-    s.future.push(slot)
-    siftUp(s, pos, slot)
+    val pos = s.future.heap.len
+    val key = Key(tick, uid, index)
+    s.future.heap.push(key)
+    siftUp(s, pos, key)
   }
-  id
+  if (!finalizer) { s.future.len = s.future.len + 1u64 }
+  EventId(uid, slot, tick)
 }
 
 fun schedule(s: &mut Simulation, delay: U64, label: U32): EventId {
@@ -145,16 +225,18 @@ fun cancel(s: &mut Simulation, id: EventId) {
 
 private fun retire(s: &mut Simulation, slot: U64) {
   s.events[slot].status = Status.Retired
-  s.free.push(slot)
+  s.events[slot].next = s.freeHead
+  s.freeHead = slot.truncU32()
 }
 
 // Destroy uses a separate FIFO. Unlink before invoking a finalizer so callbacks
 // can remove peers or append new finalizers, even if they reuse the current slot.
 private fun unlinkFinal(s: &mut Simulation, slot: U64) {
-  val prev = s.events[slot].prevFinal
-  val next = s.events[slot].nextFinal
-  if (prev == NO_SLOT) { s.firstFinal = next } else { s.events[prev].nextFinal = next }
-  if (next == NO_SLOT) { s.lastFinal = prev } else { s.events[next].prevFinal = prev }
+  val prev = s.events[slot].back
+  val next = s.events[slot].next
+  s.events[slot].queued = false
+  if (prev == NONE) { s.firstFinal = next } else { s.events[prev.toU64()].next = next }
+  if (next == NONE) { s.lastFinal = prev } else { s.events[next.toU64()].back = prev }
 }
 
 fun remove(s: &mut Simulation, id: EventId) {
@@ -163,8 +245,8 @@ fun remove(s: &mut Simulation, id: EventId) {
   if (e.status == Status.Retired) { return }
   if (e.kind == EventKind.Finalizer) { unlinkFinal(s, id.slot) }
   else {
-    if (e.status == Status.Canceled || e.position == NO_SLOT) { return }
-    unlink(s, e.position)
+    if (e.status == Status.Canceled || !e.queued) { return }
+    unlink(s, id.slot)
   }
   retire(s, id.slot)
 }
@@ -190,6 +272,7 @@ fun submitFromWorker(s: &mut Simulation, worker: U32, delay: U64, label: U32) re
 }
 
 fun admitInbox(s: &mut Simulation) {
+  if (s.inbox.len == 0u64) { return }
   for (i in 0u64 until s.inbox.len) {
     val r = s.inbox[i]
     scheduleWithContext(s, r.context, r.delay, r.label)
@@ -246,8 +329,8 @@ fun run(s: &mut Simulation, notify: (&mut Simulation, EventId, U32) -> Unit) {
 
 fun destroy(s: &mut Simulation, notify: (&mut Simulation, EventId, U32) -> Unit) {
   var visited = 0u64
-  while (s.firstFinal != NO_SLOT) decreases (MAX_EVENTS - visited) {
-    val slot = s.firstFinal
+  while (s.firstFinal != NONE) decreases (MAX_EVENTS - visited) {
+    val slot = s.firstFinal.toU64()
     val id = handleAt(s, slot)
     val e = s.events[slot]
     unlinkFinal(s, slot)
@@ -255,9 +338,9 @@ fun destroy(s: &mut Simulation, notify: (&mut Simulation, EventId, U32) -> Unit)
     if (e.status == Status.Pending) { notify(s, id, e.label) }
     visited = visited + 1u64
   }
-  s.future = Buf<U64>()
+  s.future = emptyFuture()
   s.inbox = Buf<Submission>()
   s.events = Buf<Entry>()
-  s.free = Buf<U64>()
+  s.freeHead = NONE
   s.closed = true
 }

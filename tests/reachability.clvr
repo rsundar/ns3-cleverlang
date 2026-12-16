@@ -1,0 +1,49 @@
+package eventcontract
+
+import ns3events.*
+
+// Each event kind must have a concrete path to each lifecycle status.
+// Check the ledger before teardown releases its storage.
+fun lifecycle(kind: EventKind): Bool {
+  var s = simulation()
+  var id = EventId(0u32)
+  when (kind) {
+    is EventKind.Ordinary -> { id = scheduleNow(s, 1u32) }
+    is EventKind.StopRequest -> { id = stopAfter(s, 0u64) }
+    is EventKind.Finalizer -> { id = scheduleDestroy(s, 1u32) }
+  }
+  if (s.events[id.slot].kind != kind || s.events[id.slot].status != Status.Pending) { return false }
+  cancel(s, id)
+  if (s.events[id.slot].status != Status.Canceled) { return false }
+  if (kind == EventKind.Finalizer) { remove(s, id) }
+  else { run(s) { sim, current, label -> stop(sim) } }
+  !s.stopped && s.events[id.slot].status == Status.Retired && !isPending(s, id)
+}
+
+test "all nine event kind and status pairs have witnesses" {
+  check(lifecycle(EventKind.Ordinary))
+  check(lifecycle(EventKind.StopRequest))
+  check(lifecycle(EventKind.Finalizer))
+}
+
+test "each realtime phase has a path from a fresh owner" {
+  var s = simulation()
+  var p = Pacer(Pace.Idle, true, 1u64)
+  check(p.phase == Pace.Idle)
+  startPacer(s, p)
+  pacedPoll(s, p, 0u64)
+  check(p.phase == Pace.EmptyWait)
+  schedule(s, 10u64, 1u32)
+  pacedPoll(s, p, 0u64)
+  check(p.phase == Pace.TimedWait)
+  pacedPoll(s, p, 10u64)
+  check(p.phase == Pace.Due)
+  pacedDispatch(s, p, 10u64) { sim, id, label -> stop(sim) }
+  check(p.phase == Pace.Halted)
+  startPacer(s, p)
+  scheduleNow(s, 2u32)
+  pacedPoll(s, p, 12u64)
+  var invoked = false
+  pacedDispatch(s, p, 12u64) { sim, id, label -> invoked = true }
+  check(p.phase == Pace.MissedLimit && !invoked)
+}

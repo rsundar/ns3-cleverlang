@@ -1,0 +1,5 @@
+[package]
+name = "eventruntime"
+
+[deps]
+ns3events = { path = ".." }

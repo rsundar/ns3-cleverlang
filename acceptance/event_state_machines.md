@@ -35,9 +35,22 @@ fun completionTick(): U64 {
 }
 ```
 
-An indexed binary heap orders events by tick and UID. Inspecting the head takes constant time. Inserting, popping and removing an arbitrary pending event take logarithmic heap work. Handles carry a slot, UID and timestamp. Retired slots can serve new events immediately, and the UID check keeps a handle scoped to its original registration within a simulator lifetime. Finalizers use a separate FIFO and can append or withdraw cleanup during teardown.
+The scheduler merges two queues. An arrival at or after the ordered FIFO tail appends in constant time. All other arrivals enter an indexed eight-way heap. Comparing the two heads by tick and UID preserves registration order even when a tail removal lets the same tick appear in both queues. Inspecting the next event takes constant time. Popping or removing a pending event takes constant time in the FIFO and logarithmic work in the heap. These costs exclude buffer growth.
 
-The event loop has one owner. A host using real threads must serialize producer requests before calling `submitFromWorker` or `pacedSubmit`. For realtime operation, the host supplies normalized clock readings to `pacedPoll` and `pacedDispatch` and handles waits and wakeups. Use `runWithHook` or `pacedDispatchWithHook` to observe the previous clock and context at the pre-event boundary.
+Handles retain their slot, UID and timestamp. The UID prevents stale handles from affecting recycled slots within a simulation. Each 32-byte entry uses the same links for its current queue or the free list. Only out-of-order keys require an additional 16 bytes each. Finalizers use a separate FIFO and can append or withdraw cleanup during teardown. See the [throughput and memory measurements](../bench/README.md) for sizing examples.
+
+## Native runtime
+
+The [CleverLang driver](../runtime/driver.clvr) owns the clock, registration order and pending keys across submissions. The C interface has no per-event cancellation handles. The driver can therefore queue a 16-byte tick, UID and callback index directly. Its ordered FIFO appends to a second buffer during a partial drain and swaps buffers once the front empties. Out-of-order keys use an eight-way heap. Both engines select the least child by comparing the full timestamp, UID and sibling offset in a 128-bit word. Only the handle-based core maintains inverse heap positions.
+
+The [pthread port](../runtime/port.c) protects a capacity-one mailbox and its wait predicates. A worker publishes a request by value. Only the owner accesses the callback table during a run. It uses the same decision function as the handoff explorer, commits the dispatch tick under the mailbox mutex and prefetches the binding before releasing that mutex. It then removes the key, copies the callback, recycles the binding and invokes the callback outside the lock. A hard-limit miss leaves the binding for cleanup. If a mailbox request cannot acquire binding storage at admission, the run returns `NS3_EXHAUSTED` and `ns3_free` releases its payload. The lower-level `Simulation` API remains owner-only.
+
+Run `./runtime/build.sh` from the repository root to produce `build/libns3events.a`. Compile a consumer with `clang -pthread -Iruntime example.c build/libns3events.a -o example`. The [public header](../runtime/port.h) and [working consumer](../tests/sync/consumer.c) show how to use the library.
+
+- Create a port in default, realtime, or hard-limit mode. Call `ns3_run` once on the owner. It waits for submissions even when empty. The standalone CleverLang `run` still returns when its future-event set empties.
+- Submit a callback, context, label, delay in nanoseconds, and optional payload and release function. A successful submission transfers ownership. On rejection the caller retains the payload. Worker calls can block while full. Owner callbacks use a local FIFO and can submit nested work even with a producer waiting.
+- Default mode uses simulation time at admission. Realtime mode stamps worker submissions under the mutex using elapsed monotonic time. Requests before startup use tick zero. Timed waits recheck on notification. An earlier accepted target takes priority. A hard-limit overrun ends the run before callback delivery. An out-of-range admission, exhausted UID space or full driver memory budget returns `NS3_EXHAUSTED`.
+- Pause retains work and prevents new dispatch commitments until resume. Realtime elapsed time continues during a pause. Close wakes both sides and discards uncommitted work. Already committed callbacks may finish. Join all users before freeing the port. The optional release function runs after delivery or when residual bindings are freed.
 
 ## Running the acceptance checks
 
@@ -47,9 +60,32 @@ With CleverLang 0.2.3 on the path, run this from the repository root.
 ./tests/verify.sh
 ```
 
-The script type-checks and tests the same contract twice. The acceptance package selects the scan-based reference engine. The tests package selects the runtime and links to the same scenario file. For each backend the script also proves the five laws and verifies the proof manifest. It then runs the runtime regressions and exercises heap ordering and slot reuse through the native C backend. To run just the shared scenarios for one backend, use `clever test acceptance/event_model.clvr` or `clever test tests/event_model.clvr`.
+The script type-checks and tests the same contract twice. The acceptance package selects the scan-based reference engine. The tests package selects the runtime and links to the same scenario file. For each backend the script also proves the five laws and verifies the proof manifest. It compares 100 [seeded native traces](trace.clvr) of 4,096 operations per backend, verifies five additional laws for indices, FIFO ordering and packed child comparisons and runs the runtime regressions. The [benchmark checks](../bench/run.py) also compare delivery counts and callback order digests against an independent Python priority queue. To run just the shared scenarios for one backend, use `clever test acceptance/event_model.clvr` or `clever test tests/event_model.clvr`.
 
 The tests enumerate all 27 assignments of three ticks to three events and all 81 length-four cancel/remove/run sequences for one handle. Worker scenarios exercise 0, 2, 10 and 20 workers with forward and reverse submission orders. Five bit-vector laws cover chronological precedence, same-tick UID order, symmetric jitter, and bounded interval growth. The lifecycle scenarios are executable tests. Only the five stated laws have kernel proofs.
+
+## Synchronization checks
+
+Run `CLEVER="$HOME/.clever/bin/clever" python3 tests/sync/verify.py` for just the synchronization suite. The full verification script includes this suite. It requires Python 3, CleverLang, and Clang with pthreads and ThreadSanitizer. Set `CLEVER` to the compiler path if needed.
+
+[The handoff model](../tests/sync/handoff.clvr) explores the reachable states of a capacity-one inbox with two one-shot producers, one owner, one optional pause/resume cycle, and permanent close. Pause retains requests. Close discards queued or admitted work, releases blocked producers to receive a rejection, and lets the owner exit. An idle owner can sleep. An owner asleep with runnable work or after close, or a producer blocked on an empty slot, is a failure. Every enabled edge must increase a finite progress measure. The report lists states, transitions, terminal states, and the shortest failing trace (zero on success).
+
+Replay digits 1 and 2 submit from A and B, 3 steps the owner, 4 pauses, 5 resumes, and 6 closes. The [native fixture](../tests/sync/native.c) uses condition variables to force the same four schedules. With a fault injected, each child must reach its join checkpoint and stall until the external watchdog intervenes.
+
+| Trace | Forced ordering | Injected fault |
+| --- | --- | --- |
+| 313 | Owner observes empty, A publishes, owner arms its wait | Skip the final predicate check |
+| 331 | Owner observes empty and sleeps, A publishes | Omit the wakeup |
+| 126 | A fills the inbox, B blocks, controller closes | Leave the blocked sender asleep |
+| 336 | Owner observes empty and sleeps, controller closes | Leave the owner asleep |
+
+The native tests compile the production port and driver, with barriers at the wait boundaries for controlled replays. An independent consumer also links the public library without those hooks. A fake clock exercises earlier-head replacement and a nested reply. Stress runs check FIFO and delivery counts per sender with 0, 2, 10, and 20 producers. [The memory model](../tests/sync/memory.clvr) compares vector clocks for conflicting accesses to an individual location, including early publication, reuse, closure, and competing writers. The native run also instruments the generated C and fixture with ThreadSanitizer and requires a report from a separate deliberately racy child.
+
+### What verification establishes
+
+The kernel checks the complete bounded graph by evaluation. The explorer compares reachable tuples against an independent legality predicate for every one of the 784 combinations of sender, owner and controller states. Exactly 149 are legal and reachable. The other 635 include impossible combinations such as two queued senders in a capacity-one mailbox. Each of the 365 enabled edges strictly increases a rank for this finite workload. All nine terminal states resolve both producers and exit the owner.
+
+[Runtime laws](../runtime/laws.clvr) cover the five decision outcomes, waiting and dispatch guards, progress after admission and checked deadlines. A separate bit-vector law checks each component of the vector-clock join. [Concrete engine traces](../tests/reachability.clvr) exercise all nine event-kind/status pairs and all six pacing phases. The graph proof is bounded by the stated producer and pause counts. The C adapter, OS wakeups, payload ownership and unbounded application callbacks are exercised by public-API tests, watchdog replays, ThreadSanitizer, AddressSanitizer and UndefinedBehaviorSanitizer. These checks cover the schedules executed.
 
 ## Model boundaries
 

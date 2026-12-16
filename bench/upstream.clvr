@@ -1,0 +1,38 @@
+package eventbench
+
+import ns3events.*
+
+@limits(heap = 2048 MiB)
+
+// The host supplies the same delay stream, clock and order check to all engines.
+data Sample(val clock: U64)
+fun Sample.delay(&mut this, label: U32): U64 = 1u64
+fun Sample.begin(&mut this) {}
+fun Sample.observe(&mut this, tick: U64, label: U32) { this.clock = tick }
+
+cap class Workload models Sample {
+  extern fun delay(&mut this, label: U32): U64 = "bench_delay"
+  extern fun begin(&mut this) = "bench_begin"
+  extern fun observe(&mut this, tick: U64, label: U32) = "bench_observe"
+}
+
+// Upstream stops on the callback after the last replacement. With zero
+// replacements we instead drain a fixed batch, as in the local benchmarks.
+export fun runClever(host: &mut Workload, population: U32, replacements: U32) {
+  var s = simulation()
+  for (i in 0u32 until population) {
+    schedule(s, host.delay(i), i)
+  }
+  var remaining = replacements
+  var next = population
+  host.begin()
+  run(s) { sim, id, label ->
+    host.observe(sim.now, label)
+    if (remaining > 0u32) {
+      schedule(sim, host.delay(next), next)
+      next = next + 1u32
+      remaining = remaining - 1u32
+    } else if (replacements > 0u32) { stop(sim) }
+  }
+  destroy(s) { sim, id, label -> }
+}

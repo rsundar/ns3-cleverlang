@@ -1,0 +1,34 @@
+package eventcontract
+import ns3events.*
+
+// Run the same native workload against both schedulers. Mix small ticks,
+// stale handles, partial drains and migration. Hash each queue observation
+// and the callback sequence. Use wrapping arithmetic only for the PRNG and hash.
+export fun traceDigest(seed: U32): U64 {
+  var s = simulation()
+  var ids = Buf<EventId>()
+  var x = seed
+  var digest = 0u64
+  for (i in 0u32 until 4096u32) {
+    x = x *% 1664525u32 +% 1013904223u32
+    val op = (x >> 16u32) % 32u32
+    val slot = if (ids.len == 0u64) { 0u64 } else { x.toU64() % ids.len }
+    if (op < 15u32) { ids.push(schedule(s, (x % 37u32).toU64(), i)) }
+    else if (op == 15u32) { ids.push(scheduleDestroy(s, i)) }
+    else if (op == 16u32) { replaceScheduler(s) }
+    else if (op < 21u32 && ids.len > 0u64) { cancel(s, ids[slot]) }
+    else if (op < 25u32 && ids.len > 0u64) { remove(s, ids[slot]) }
+    else if (!finished(s)) {
+      dispatchNext(s) { sim, id, label ->
+        digest = record(digest, sim.now, label, id.uid)
+      }
+    }
+    digest = digest *% 65599u64 +% s.future.len +% s.processed
+  }
+  run(s) { sim, id, label -> digest = record(digest, sim.now, label, id.uid) }
+  destroy(s) { sim, id, label -> digest = record(digest, sim.now, label, id.uid) }
+  digest
+}
+
+private fun record(hash: U64, tick: U64, label: U32, uid: U32): U64 =
+  ((hash *% 65599u64 +% tick) *% 65599u64 +% label.toU64()) *% 65599u64 +% uid.toU64()

@@ -106,3 +106,83 @@ test "the run entry point calls the pre-event hook for canceled slots and nested
   check(ticks.len == 3u64 && ticks[0u64] == 0u64 && ticks[1u64] == 3u64 && ticks[2u64] == 5u64)
   check(delivered == 2u32 && s.context == 7u32)
 }
+
+// Heap and queue indices share the UID-space bound.
+law compact_indices(index: U64):
+  index >= MAX_EVENTS || (index.truncU32().toU64() == index && index.truncU32() != NONE)
+  proof by bv
+
+law fifo_append_preserves_order(a: U64, b: U64, u: U32, v: U32):
+  a > b || u >= v || precedes(a, u, b, v)
+  proof by bv
+
+law heap_parent_is_earlier_index(i: U64):
+  i == 0u64 || (i -% 1u64) / FANOUT < i
+  proof by bv
+
+// Force equal-time keys on both sides of the merge. Removing the FIFO
+// tail allows a later event at the heap's tick to enter the FIFO.
+fun mergeTrace(): Bool {
+  var s = simulationWithCapacity(2u64, 1u64)
+  val first = schedule(s, 1u64, 1u32)
+  val tail = schedule(s, 9u64, 2u32)
+  val heap = schedule(s, 4u64, 3u32)
+  remove(s, tail)
+  val ordered = schedule(s, 4u64, 4u32)
+  if (!s.events[ordered.slot].ordered || s.events[heap.slot].ordered) { return false }
+  cancel(s, tail)
+  remove(s, first)
+  replaceScheduler(s)
+  if (nextSlot(s) != heap.slot) { return false }
+  val slot = popNext(s)
+  remove(s, heap)
+  if (s.future.len != 1u64 || !isPending(s, heap)) { return false }
+  enterEvent(s, slot)
+  val end = schedule(s, 2u64, 5u32)
+  val silent = schedule(s, 0u64, 6u32)
+  cancel(s, silent)
+  remove(s, ordered)
+  if (nextSlot(s) != silent.slot || !isPending(s, end)) { return false }
+  var calls = 0u32
+  run(s) { sim, id, label -> calls = calls + label }
+  calls == 5u32 && s.processed == 3u64 && s.now == 6u64 && s.future.len == 0u64
+}
+
+test "a migrated heap wins a UID tie after removing and reusing the FIFO tail" {
+  check(mergeTrace())
+}
+
+test "the FIFO can empty before the heap and restart at the maximum tick" {
+  var s = simulationWithCapacity(4u64, 0u64)
+  val a = schedule(s, MAX_TICK, 1u32)
+  val b = schedule(s, MAX_TICK - 1u64, 2u32)
+  remove(s, a)
+  check(s.future.first == NONE && s.future.last == NONE && nextSlot(s) == b.slot)
+  val c = schedule(s, MAX_TICK, 3u32)
+  var seen = 0u32
+  run(s) { sim, id, label -> seen = seen * 10u32 + label }
+  check(seen == 23u32 && !isPending(s, c) && s.now == MAX_TICK)
+}
+
+law packed_child_order(t: U64, u: U32, i: U32, v: U64, w: U32, j: U32):
+  (childRank(t, u, i) < childRank(v, w, j)) ==
+  (precedes(t, u, v, w) || (t == v && u == w && i < j))
+  proof by bv
+
+law packed_child_offset(t: U64, u: U32, i: U32):
+  childRank(t, u, i).truncU32() == i
+  proof by bv
+
+test "each offset can win a full or partial sibling group at high timestamps" {
+  for (size in 1u64 until 9u64) {
+    for (best in 0u64 until size) {
+      var heap = Buf<Key>()
+      heap.push(Key(0u64, 4u32, 0u32))
+      for (i in 0u64 until size) {
+        val uid = if (i == best) { 0xfffffffeu32 } else { 0xffffffffu32 }
+        heap.push(Key(MAX_TICK, uid, i.truncU32()))
+      }
+      check(leastChild(heap, 1u64) == best + 1u64)
+    }
+  }
+}

@@ -1,0 +1,109 @@
+package syncmodel
+
+// Vector clock components are the producer, owner and closing thread.
+// All three are independent until an explicit acquire sees a release.
+// Each location tracks the latest read and write epoch of each participant.
+enum Actor { Producer, OwnerThread, Closer }
+data Clock3(val producer: U32, val owner: U32, val closer: U32)
+data Location(val reads: Clock3, val writes: Clock3)
+
+fun zeroClock(): Clock3 = Clock3(0u32, 0u32, 0u32)
+fun location(): Location = Location(zeroClock(), zeroClock())
+fun latest(a: U32, b: U32): U32 = if (a > b) { a } else { b }
+
+fun merge(a: Clock3, b: Clock3): Clock3 =
+  Clock3(latest(a.producer, b.producer), latest(a.owner, b.owner), latest(a.closer, b.closer))
+
+fun observed(now: Clock3, earlier: Clock3): Bool =
+  earlier.producer <= now.producer && earlier.owner <= now.owner && earlier.closer <= now.closer
+
+fun advance(now: &mut Clock3, actor: Actor) {
+  if (actor == Actor.Producer) { now.producer = now.producer + 1u32 }
+  if (actor == Actor.OwnerThread) { now.owner = now.owner + 1u32 }
+  if (actor == Actor.Closer) { now.closer = now.closer + 1u32 }
+}
+
+fun acquire(now: &mut Clock3, actor: Actor, released: Clock3) {
+  now = merge(now, released)
+  advance(now, actor)
+}
+
+fun release(now: &mut Clock3, actor: Actor): Clock3 {
+  advance(now, actor)
+  now
+}
+
+fun record(epochs: &mut Clock3, actor: Actor, now: Clock3) {
+  if (actor == Actor.Producer) { epochs.producer = now.producer }
+  if (actor == Actor.OwnerThread) { epochs.owner = now.owner }
+  if (actor == Actor.Closer) { epochs.closer = now.closer }
+}
+
+// Returns true if this access conflicts with an unordered earlier access.
+// Scheduling two operations one after another supplies no synchronization edge.
+fun access(cell: &mut Location, now: &mut Clock3, actor: Actor, write: Bool): Bool {
+  advance(now, actor)
+  val conflict = !observed(now, cell.writes) || (write && !observed(now, cell.reads))
+  if (write) { record(cell.writes, actor, now) }
+  else { record(cell.reads, actor, now) }
+  conflict
+}
+
+test "publication requires a release after initialization and an acquire before consumption" {
+  for (mode in 0u32 until 3u32) {
+    var slot = location()
+    var writer = zeroClock()
+    var reader = zeroClock()
+    var token = zeroClock()
+    if (mode == 1u32) { token = release(writer, Actor.Producer) }
+    check(!access(slot, writer, Actor.Producer, true))
+    if (mode != 1u32) { token = release(writer, Actor.Producer) }
+    if (mode != 2u32) { acquire(reader, Actor.OwnerThread, token) }
+    check(access(slot, reader, Actor.OwnerThread, false) == (mode != 0u32))
+  }
+}
+
+test "a slot cannot be overwritten until the previous read is ordered before reuse" {
+  var slot = location()
+  var writer = zeroClock()
+  var reader = zeroClock()
+  check(!access(slot, writer, Actor.Producer, true))
+  acquire(reader, Actor.OwnerThread, release(writer, Actor.Producer))
+  check(!access(slot, reader, Actor.OwnerThread, false))
+  var unsafeCopy = slot
+  var early = writer
+  check(access(unsafeCopy, early, Actor.Producer, true))
+  acquire(writer, Actor.Producer, release(reader, Actor.OwnerThread))
+  check(!access(slot, writer, Actor.Producer, true))
+}
+
+test "close must be ordered after both readers" {
+  var closed = location()
+  var sender = zeroClock()
+  var owner = zeroClock()
+  var closer = zeroClock()
+  check(!access(closed, sender, Actor.Producer, false))
+  check(!access(closed, owner, Actor.OwnerThread, false))
+  acquire(closer, Actor.Closer, release(sender, Actor.Producer))
+  var partial = closed
+  var early = closer
+  check(access(partial, early, Actor.Closer, true))
+  acquire(closer, Actor.Closer, release(owner, Actor.OwnerThread))
+  check(!access(closed, closer, Actor.Closer, true))
+}
+
+test "overlapping writers require a happens-before edge even when there are no readers" {
+  var slot = location()
+  var first = zeroClock()
+  var second = zeroClock()
+  check(!access(slot, first, Actor.Producer, true))
+  var unordered = slot
+  check(access(unordered, second, Actor.OwnerThread, true))
+  acquire(second, Actor.OwnerThread, release(first, Actor.Producer))
+  check(!access(slot, second, Actor.OwnerThread, true))
+}
+
+// merge applies this join independently to all three actor epochs.
+law epoch_join_preserves_both_histories(a: U32, b: U32):
+  latest(a,b) >= a && latest(a,b) >= b && (latest(a,b) == a || latest(a,b) == b)
+  proof by bv

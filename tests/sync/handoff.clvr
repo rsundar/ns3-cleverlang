@@ -1,0 +1,319 @@
+package syncmodel
+
+import ns3events.*
+import eventruntime.*
+
+// One owner, two one-shot senders, a capacity-one mailbox and a controller.
+// Ready -> Blocked -> Ready is a retry, never an implicit successful send.
+enum Sender { Ready, Blocked, Queued, Admitted, Delivered, Rejected, Discarded }
+enum Owner { Inspect, Arming, Sleeping, Exited }
+enum Control { Running, Paused, Resumed, Closed }
+enum Fault { None, SkipRecheck, DropSignal, StrandSender, StrandOwner }
+data Port(val a: Sender, val b: Sender, val owner: Owner, val control: Control)
+
+fun initial(): Port = Port(Sender.Ready, Sender.Ready, Owner.Inspect, Control.Running)
+fun full(p: Port): Bool = p.a == Sender.Queued || p.b == Sender.Queued
+fun pending(p: Port): Bool = p.a == Sender.Admitted || p.b == Sender.Admitted
+fun waiting(p: Port): Bool = p.owner == Owner.Sleeping
+fun terminal(x: Sender): Bool =
+  x == Sender.Delivered || x == Sender.Rejected || x == Sender.Discarded
+
+fun wakeOwner(p: &mut Port) {
+  if (waiting(p)) { p.owner = Owner.Inspect }
+}
+
+fun publish(p: &mut Port, fault: Fault): Sender {
+  if (p.control == Control.Closed) { return Sender.Rejected }
+  if (full(p)) { return Sender.Blocked }
+  if (fault != Fault.DropSignal) { wakeOwner(p) }
+  Sender.Queued
+}
+
+fun onClose(x: Sender, fault: Fault): Sender {
+  if (x == Sender.Blocked && fault != Fault.StrandSender) { return Sender.Ready }
+  if (x == Sender.Queued || x == Sender.Admitted) { return Sender.Discarded }
+  x
+}
+
+// Each transition is indivisible at the port lock. An earlier observation of
+// an empty queue is only a hint. Recheck under that lock before actually parking.
+fun ownerStep(p: &mut Port, fault: Fault) {
+  if (waiting(p) || p.owner == Owner.Exited) { return }
+  if (p.owner == Owner.Arming && fault == Fault.SkipRecheck) {
+    p.owner = Owner.Sleeping
+    return
+  }
+  // Default-mode abstraction of the exact runtime selector. A queued
+  // request and an already admitted head are represented by zero ticks.
+  val head = if (pending(p)) { 0u64 } else { EMPTY }
+  val incoming = if (full(p)) { 0u64 } else { EMPTY }
+  val choice = ns3Decide(p.control == Control.Closed, p.control == Control.Paused,
+                         false, pending(p), head, incoming, 0u64)
+  if (choice == CLOSED) { p.owner = Owner.Exited; return }
+  if (choice == PARK && p.control == Control.Paused) { p.owner = Owner.Sleeping; return }
+  if (choice == DISPATCH) {
+    if (p.a == Sender.Admitted) { p.a = Sender.Delivered }
+    else { p.b = Sender.Delivered }
+    p.owner = Owner.Inspect
+  } else if (choice == TAKE) {
+    if (p.a == Sender.Queued) { p.a = Sender.Admitted }
+    else { p.b = Sender.Admitted }
+    if (p.a == Sender.Blocked) { p.a = Sender.Ready }
+    if (p.b == Sender.Blocked) { p.b = Sender.Ready }
+    p.owner = Owner.Inspect
+  } else if (p.owner == Owner.Arming) { p.owner = Owner.Sleeping }
+  else { p.owner = Owner.Arming }
+}
+
+// Replay digits: 1/2 publish, 3 owner, 4 pause, 5 resume, 6 permanent close.
+// Disabled operations produce no edge. A pause is allowed once per history.
+fun step(state: Port, action: U64, fault: Fault): Port {
+  var p = state
+  if (action == 1u64 && p.a == Sender.Ready) {
+    val result = publish(p, fault)
+    p.a = result
+  }
+  if (action == 2u64 && p.b == Sender.Ready) {
+    val result = publish(p, fault)
+    p.b = result
+  }
+  if (action == 3u64) { ownerStep(p, fault) }
+  if (action == 4u64 && p.control == Control.Running) {
+    p.control = Control.Paused
+    wakeOwner(p)
+  }
+  if (action == 5u64 && p.control == Control.Paused) {
+    p.control = Control.Resumed
+    wakeOwner(p)
+  }
+  if (action == 6u64 && p.control != Control.Closed) {
+    p.control = Control.Closed
+    p.a = onClose(p.a, fault)
+    p.b = onClose(p.b, fault)
+    if (fault != Fault.StrandOwner) { wakeOwner(p) }
+  }
+  p
+}
+
+// A later publication or unrelated shutdown must not be required to rescue
+// an already enabled waiter. A paused owner and an idle realtime owner can wait.
+fun stranded(p: Port): Bool {
+  val blocked = p.a == Sender.Blocked || p.b == Sender.Blocked
+  if (blocked && !full(p)) { return true }
+  if (p.control == Control.Closed) { return waiting(p) }
+  waiting(p) && p.control != Control.Paused && (full(p) || pending(p))
+}
+
+// A drain advances the queued sender by two and may unblock its peer by
+// one. Every enabled edge must increase the total rank, ruling out busy cycles
+// in this finite workload as well as checking terminal states for deadlock.
+fun senderRank(x: Sender): U32 {
+  if (x == Sender.Ready) { return 0u32 }
+  if (x == Sender.Blocked) { return 1u32 }
+  if (x == Sender.Queued) { return 3u32 }
+  if (x == Sender.Admitted) { return 5u32 }
+  7u32
+}
+
+fun progress(p: Port): U32 {
+  var phase = 0u32
+  if (p.control == Control.Paused) { phase = 1u32 }
+  if (p.control == Control.Resumed) { phase = 2u32 }
+  if (p.control == Control.Closed) { phase = 3u32 }
+  var owner = 0u32
+  if (p.owner == Owner.Arming) { owner = 1u32 }
+  if (waiting(p)) { owner = 2u32 }
+  if (p.owner == Owner.Exited) { owner = 3u32 }
+  phase * 64u32 + (senderRank(p.a) + senderRank(p.b)) * 4u32 + owner
+}
+
+data Node(val state: Port, val trace: U64)
+data Report(val states: U64, val edges: U64, val completed: U64, val violation: U64)
+
+// Independent specification of the legal product, without calling step().
+// Arming is entered with an empty slot and nothing admitted. Producers may
+// subsequently fill one slot. Closing during arming can therefore discard one.
+fun legal(p: Port): Bool {
+  if (p.control == Control.Closed) {
+    if (p.owner == Owner.Sleeping) { return false }
+    if (!(terminal(p.a) || p.a == Sender.Ready) || !(terminal(p.b) || p.b == Sender.Ready)) {
+      return false
+    }
+    return !(p.owner == Owner.Arming && p.a == Sender.Discarded && p.b == Sender.Discarded)
+  }
+  if (p.owner == Owner.Exited || p.a == Sender.Rejected || p.b == Sender.Rejected ||
+      p.a == Sender.Discarded || p.b == Sender.Discarded) { return false }
+  if (p.a == Sender.Blocked && p.b != Sender.Queued) { return false }
+  if (p.b == Sender.Blocked && p.a != Sender.Queued) { return false }
+  if (p.a == Sender.Queued && p.b == Sender.Queued) { return false }
+  if (p.a == Sender.Admitted && p.b == Sender.Admitted) { return false }
+  if (p.owner == Owner.Arming && pending(p)) { return false }
+  if (p.owner == Owner.Sleeping && p.control != Control.Paused && (pending(p) || full(p))) {
+    return false
+  }
+  true
+}
+
+fun senderAt(i: U64): Sender {
+  if (i == 0u64) { return Sender.Ready }
+  if (i == 1u64) { return Sender.Blocked }
+  if (i == 2u64) { return Sender.Queued }
+  if (i == 3u64) { return Sender.Admitted }
+  if (i == 4u64) { return Sender.Delivered }
+  if (i == 5u64) { return Sender.Rejected }
+  Sender.Discarded
+}
+
+fun ownerAt(i: U64): Owner {
+  if (i == 0u64) { return Owner.Inspect }
+  if (i == 1u64) { return Owner.Arming }
+  if (i == 2u64) { return Owner.Sleeping }
+  Owner.Exited
+}
+
+fun controlAt(i: U64): Control {
+  if (i == 0u64) { return Control.Running }
+  if (i == 1u64) { return Control.Paused }
+  if (i == 2u64) { return Control.Resumed }
+  Control.Closed
+}
+
+fun combination(i: U64): Port =
+  Port(senderAt(i % 7u64), senderAt(i / 7u64 % 7u64),
+       ownerAt(i / 49u64 % 4u64), controlAt(i / 196u64))
+
+fun senderIndex(x: Sender): U64 = when (x) {
+  is Sender.Ready -> 0u64
+  is Sender.Blocked -> 1u64
+  is Sender.Queued -> 2u64
+  is Sender.Admitted -> 3u64
+  is Sender.Delivered -> 4u64
+  is Sender.Rejected -> 5u64
+  is Sender.Discarded -> 6u64
+}
+
+fun stateIndex(p: Port): U64 {
+  val owner = when (p.owner) {
+    is Owner.Inspect -> 0u64
+    is Owner.Arming -> 1u64
+    is Owner.Sleeping -> 2u64
+    is Owner.Exited -> 3u64
+  }
+  val control = when (p.control) {
+    is Control.Running -> 0u64
+    is Control.Paused -> 1u64
+    is Control.Resumed -> 2u64
+    is Control.Closed -> 3u64
+  }
+  senderIndex(p.a) + 7u64 * senderIndex(p.b) + 49u64 * owner + 196u64 * control
+}
+
+// Check both directions. Also verify the encoding is bijective so two
+// states can never share a visited bit.
+fun exactCoverage(visited: &Bytes): Bool {
+  for (i in 0u64 until 784u64) {
+    val state = combination(i)
+    if (stateIndex(state) != i || legal(state) != (visited[i] != 0u8)) { return false }
+  }
+  true
+}
+
+fun explore(fault: Fault): Report {
+  var queue = Buf<Node>()
+  queue.push(Node(initial(), 0u64))
+  var visited = Bytes()
+  visited.resize(784u64, 0u8)
+  visited[stateIndex(initial())] = 1u8
+  var cursor = 0u64
+  var edges = 0u64
+  var completed = 0u64
+  // At most 7 * 7 * 4 * 4 distinct states. BFS retains the shortest replay.
+  while (cursor < queue.len) decreases (785u64 - cursor) {
+    val node = queue[cursor]
+    val p = node.state
+    if (stranded(p) || (p.a == Sender.Queued && p.b == Sender.Queued)) {
+      return Report(cursor, edges, completed, node.trace)
+    }
+    var enabled = false
+    for (action in 1u64 until 7u64) {
+      val next = step(p, action, fault)
+      if (next != p) {
+        if (progress(next) <= progress(p)) {
+          return Report(cursor, edges, completed, node.trace * 10u64 + action)
+        }
+        enabled = true
+        edges = edges + 1u64
+        val index = stateIndex(next)
+        if (visited[index] == 0u8) {
+          visited[index] = 1u8
+          queue.push(Node(next, node.trace * 10u64 + action))
+        }
+      }
+    }
+    if (!enabled) {
+      if (p.owner != Owner.Exited || !terminal(p.a) || !terminal(p.b)) {
+        return Report(cursor, edges, completed, node.trace)
+      }
+      completed = completed + 1u64
+    }
+    cursor = cursor + 1u64
+  }
+  if (!exactCoverage(visited)) { return Report(cursor, edges, completed, 999u64) }
+  Report(cursor, edges, completed, 0u64)
+}
+
+test "every reachable handoff can progress or is closed with both senders resolved" {
+  val report = explore(Fault.None)
+  check(report == Report(149u64, 365u64, 9u64, 0u64))
+}
+
+test "missing recheck, signal and shutdown broadcasts produce shortest replay traces" {
+  check(explore(Fault.SkipRecheck).violation == 313u64)
+  check(explore(Fault.DropSignal).violation == 331u64)
+  check(explore(Fault.StrandSender).violation == 126u64)
+  check(explore(Fault.StrandOwner).violation == 336u64)
+}
+
+fun coverage(): Report = explore(Fault.None)
+
+law complete_handoff_graph(): coverage() == Report(149u64, 365u64, 9u64, 0u64)
+  proof by decide
+
+// Serial timing oracles for comparison with the persistent native driver.
+fun realtimeHandoff(wall: U64, delay: U64): U64 {
+  var s = simulation()
+  var p = Pacer(Pace.Idle, false, 0u64)
+  schedule(s, 100u64, 9u32)
+  startPacer(s, p)
+  pacedPoll(s, p, wall)
+  if (p.phase != Pace.TimedWait) { return 0u64 }
+  pacedSubmit(s, p, wall, 7u32, delay, 1u32)
+  val deadline = wall + delay
+  pacedPoll(s, p, deadline)
+  if (p.phase != Pace.Due) { return 0u64 }
+  var result = 0u64
+  pacedDispatch(s, p, deadline) { sim, id, label ->
+    if (label == 1u32 && sim.context == 7u32) { scheduleNow(sim, 2u32) }
+  }
+  if (p.phase != Pace.Due) { return 0u64 }
+  pacedDispatch(s, p, deadline) { sim, id, label ->
+    if (label == 2u32 && sim.context == 7u32) { result = sim.now }
+  }
+  result
+}
+
+fun defaultHandoff(context: U32, delay: U64, label: U32): U64 {
+  var s = simulation()
+  schedule(s, 15u64, 0u32)
+  run(s) { sim, id, current -> submitFromWorker(sim, context, delay, label); stop(sim) }
+  var result = 0u64
+  run(s) { sim, id, current ->
+    if (current == label && sim.context == context) { result = sim.now }
+  }
+  result
+}
+
+test "runtime uses admission time for default and submission time for realtime" {
+  check(defaultHandoff(7u32, 3u64, 1u32) == 18u64)
+  check(realtimeHandoff(10u64, 3u64) == 13u64)
+}

@@ -1,0 +1,87 @@
+package eventruntime
+
+import ns3events.*
+
+// Check the actual decision function called at the port's linearization point.
+law close_wins(paused: Bool, rt: Bool, admitted: Bool, h: U64, q: U64, w: U64):
+  ns3Decide(true, paused, rt, admitted, h, q, w) == CLOSED
+  proof by bv
+
+law pause_retains(rt: Bool, admitted: Bool, h: U64, q: U64, w: U64):
+  ns3Decide(false, true, rt, admitted, h, q, w) == PARK
+  proof by bv
+
+law no_lost_work(rt: Bool, admitted: Bool, h: U64, q: U64, w: U64):
+  (ns3Decide(false, false, rt, admitted, h, q, w) == PARK) == (h == EMPTY && q == EMPTY)
+  proof by bv
+
+law earlier_arrival_first(admitted: Bool, h: U64, q: U64, w: U64):
+  !(q < h) || ns3Decide(false, false, true, admitted, h, q, w) == TAKE
+  proof by bv
+
+law realtime_dispatch_is_due(admitted: Bool, h: U64, q: U64, w: U64):
+  ns3Decide(false, false, true, admitted, h, q, w) != DISPATCH || (h != EMPTY && h <= w && h <= q)
+  proof by bv
+
+law bounded_default_drain(h: U64, q: U64, w: U64):
+  h == EMPTY || ns3Decide(false, false, false, true, h, q, w) == DISPATCH
+  proof by bv
+
+law checked_deadline(base: U64, delay: U64):
+  (ns3Target(base, delay) == EMPTY) == (base > 0x7fffffffffffffffu64 || delay > 0x7fffffffffffffffu64 -% base)
+  proof by bv
+
+law accepted_deadline_does_not_wrap(base: U64, delay: U64):
+  ns3Target(base, delay) == EMPTY || (ns3Target(base, delay) >= base && ns3Target(base, delay) -% base == delay)
+  proof by bv
+
+law driver_choices_reachable():
+  ns3Decide(true, false, false, false, EMPTY, EMPTY, 0u64) == CLOSED &&
+  ns3Decide(false, false, false, false, EMPTY, 1u64, 0u64) == TAKE &&
+  ns3Decide(false, false, false, true, 1u64, EMPTY, 0u64) == DISPATCH &&
+  ns3Decide(false, false, true, false, EMPTY, EMPTY, 0u64) == PARK &&
+  ns3Decide(false, false, true, false, 1u64, EMPTY, 0u64) == TIMED
+  proof by decide
+
+law timed_wait_requires_empty_inbox(rt: Bool, admitted: Bool, h: U64, q: U64, w: U64):
+  ns3Decide(false, false, rt, admitted, h, q, w) != TIMED ||
+  (rt && q == EMPTY && h != EMPTY && h > w)
+  proof by bv
+
+test "pending capacity accounts for growth copies and rejects oversized reservations" {
+  check(ns3Capacity(0u32) == 33554432u64)
+  check(ns3Capacity(1u32) == 33554432u64)
+  check(ns3Capacity(5000000u32) == 20000000u64)
+  check(ns3Capacity(40000000u32) == 40000000u64)
+  check(ns3Capacity((QUEUE_BUDGET / 48u64).truncU32()) == QUEUE_BUDGET / 48u64)
+  check(ns3Capacity((QUEUE_BUDGET / 48u64 + 1u64).truncU32()) == 0u64)
+}
+
+test "a partial FIFO drain, heap arrivals and back buffer rotations preserve UID order" {
+  var q = pendingQueue(1u64)
+  insert(q, Key(1u64, 4u32, 0u32))
+  insert(q, Key(4u64, 5u32, 1u32))
+  insert(q, Key(6u64, 6u32, 2u32))
+  removeHead(q, true)
+  insert(q, Key(7u64, 7u32, 3u32))
+  insert(q, Key(4u64, 8u32, 4u32))
+  insert(q, Key(7u64, 9u32, 5u32))
+  insert(q, Key(3u64, 10u32, 6u32))
+  var trace = 0u64
+  for (i in 0u64 until 6u64) {
+    val fifo = orderedFirst(q)
+    val head = if (fifo) { q.front[q.first] } else { q.heap[0u64] }
+    trace = trace * 10u64 + head.slot.toU64()
+    removeHead(q, fifo)
+  }
+  check(trace == 614235u64)
+  check(q.first == 0u64 && q.front.len == 0u64 && q.back.len == 0u64 && q.heap.len == 0u64)
+  insert(q, Key(8u64, 11u32, 0u32))
+  insert(q, Key(9u64, 12u32, 1u32))
+  for (i in 0u64 until 100u64) {
+    check(orderedFirst(q) && q.front[q.first].tick == 8u64 + i)
+    removeHead(q, true)
+    insert(q, Key(10u64 + i, 13u32 + i.truncU32(), 2u32 + i.truncU32()))
+    check(q.front.len <= 2u64 && q.back.len <= 2u64)
+  }
+}
