@@ -1,0 +1,89 @@
+package actortest
+import actors.*
+
+// Exercise high-water edges directly. Reaching serial exhaustion by
+// enumerating all smaller counter values would be infeasible.
+fun boundaries(): Bool {
+  var n = node(1u64, 2u64, 7u64, 1u64)
+  val dst = 2u64 * STRIDE + 1u64
+  for (i in 1u64 until 4097u64) {
+    val pid = spawnActor(n)
+    if (pid != STRIDE + i || stopActor(n, pid) != OK || alive(n, pid)) { return false }
+  }
+  if (spawnActor(n) != 0u64 || n.actors.len != 4096u64 || step(n).status != IDLE) { return false }
+  var m = node(1u64, 2u64, 7u64, 1u64)
+  val p = spawnActor(m)
+  m.serial = NEVER - 1u64
+  if (monitor(m, p, p) != NEVER || stopActor(m, p) != OK ||
+      m.watching.len != 0u64 || m.observers.len != 0u64 || m.inbox.len != 0u64) { return false }
+  val q = spawnActor(m)
+  if (monitor(m, q, dst) != 0u64 || m.serial != NEVER) { return false }
+  m.links[1u64] = Link(true, NEVER - 5u64, NEVER - 1u64)
+  if (send(m, q, dst, 1u64, 0u64) != OK || sent(m, 2u64, NEVER) != INVALID ||
+      sent(m, 2u64, NEVER - 4u64) != OK || send(m, q, dst, 1u64, 0u64) != BLOCKED) { return false }
+  val last = Frame(7u64, NEVER, Signal(DATA, dst, q, 1u64, NEVER, 0u64))
+  if (acceptFrame(m, 2u64, last) != OK || acceptFrame(m, 2u64, last) != STALE ||
+      m.inbox.len != 1u64 || m.links[1u64].accepted != NEVER) { return false }
+  // All data bits of a U64, in every payload word, through the real codec.
+  for (i in 0u64 until 64u64) {
+    val x = 1u64 << i.truncU32()
+    val f = Frame(x, x +% 1u64, Signal(x +% 2u64, x +% 3u64, x +% 4u64,
+                                       x +% 5u64, x +% 6u64, x +% 7u64))
+    val b = encodeFrame(f)
+    if (b.len != FRAME_SIZE || decodeFrame(b) != f) { return false }
+  }
+  var bytes = encodeFrame(last)
+  bytes.push(0u8)
+  if (decodeFrame(bytes).session != 0u64) { return false }
+  for (i in 0u64 until FRAME_SIZE) {
+    if (decodeFrame(bytes.sub(0u64, i)).session != 0u64) { return false }
+  }
+  sharedInboxLimit() && peerIsolation()
+}
+
+// Seed a reachable full inbox directly to avoid quadratic setup. All data
+// slots belong to sixteen live actors. The watcher still needs its notice.
+private fun sharedInboxLimit(): Bool {
+  var n = node(1u64, 2u64, 5u64, 4096u64)
+  val listener = spawnActor(n)
+  val target = spawnActor(n)
+  if (monitor(n, listener, target) != 1u64) { return false }
+  for (i in 0u64 until 16u64) {
+    val dst = spawnActor(n)
+    for (j in 0u64 until 4096u64) {
+      n.inbox.push(Signal(DATA, listener, dst, 1u64, j, 0u64))
+    }
+  }
+  if (send(n, listener, listener, 2u64, 42u64) != BLOCKED ||
+      stopActor(n, target) != OK || n.inbox.len != 65537u64 ||
+      arm(n, listener, DOWN, NEVER) != OK ||
+      step(n).signal != Signal(DIED, target, listener, DOWN, NORMAL, 1u64)) { return false }
+  if (send(n, listener, listener, 2u64, 42u64) != BLOCKED ||
+      arm(n, listener + 2u64, ANY, NEVER) != OK || step(n).status != OK) { return false }
+  send(n, listener, listener, 2u64, 42u64) == OK && n.inbox.len == 65536u64
+}
+
+// Two observers can legitimately use the same numeric reference. Losing
+// one link must neither erase the other observer nor consume its reply.
+private fun peerIsolation(): Bool {
+  var a = node(1u64, 3u64, 5u64, 1u64)
+  var b = node(2u64, 3u64, 5u64, 1u64)
+  var c = node(3u64, 3u64, 5u64, 1u64)
+  val x = spawnActor(a)
+  val y = spawnActor(b)
+  val z = spawnActor(c)
+  if (monitor(a, x, z) != 1u64 || monitor(b, y, z) != 1u64 ||
+      transfer(a, c, 0u64) != OK || transfer(b, c, 0u64) != OK ||
+      c.observers.len != 2u64) { return false }
+  val extra = Frame(5u64, 2u64, Signal(WATCH, x, z, ANY, 0u64, 2u64))
+  val forged = Frame(5u64, 1u64, Signal(CANCELLED, z, y, ANY, 0u64, 1u64))
+  if (acceptFrame(c, 1u64, extra) != INVALID || c.links[0u64].accepted != 1u64 ||
+      acceptFrame(b, 3u64, forged) != INVALID || b.watching.len != 1u64 ||
+      disconnect(c, 1u64) != OK || disconnect(a, 3u64) != OK ||
+      c.observers.len != 1u64 || stopActor(c, z) != OK ||
+      c.wire.len != 1u64 || transfer(c, b, 0u64) != OK) { return false }
+  if (arm(a, x, DOWN, NEVER) != OK || arm(b, y, DOWN, NEVER) != OK) { return false }
+  step(a).signal == Signal(DIED, z, x, DOWN, DISCONNECTED, 1u64) &&
+    step(b).signal == Signal(DIED, z, y, DOWN, NORMAL, 1u64) &&
+    c.observers.len == 0u64 && c.wire.len == 0u64
+}

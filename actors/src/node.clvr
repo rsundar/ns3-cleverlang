@@ -10,6 +10,7 @@ const DATA: U64 = 1u64
 const WATCH: U64 = 2u64
 const DIED: U64 = 3u64
 const CANCEL: U64 = 4u64
+const CANCELLED: U64 = 5u64
 const NORMAL: U64 = 1u64
 const NOPROC: U64 = 2u64
 const DISCONNECTED: U64 = 3u64
@@ -23,7 +24,7 @@ const GAP: U64 = 6u64
 const IDLE: U64 = 7u64
 const TIMEOUT: U64 = 8u64
 
-data Actor(val alive: Bool, val waiting: Bool, val tag: U64, val untilTick: U64)
+data Actor(val alive: Bool, val waiting: Bool, val tag: U64, val untilTick: U64, val monitorRef: U64)
 data Signal(val kind: U64, val src: U64, val dst: U64, val tag: U64, val value: U64, val ref: U64)
 data Frame(val session: U64, val seq: U64, val signal: Signal)
 data ResultStep(val status: U64, val signal: Signal)
@@ -31,76 +32,106 @@ data Link(val connected: Bool, val issued: U64, val accepted: U64)
 data Node(val id: U64, val session: U64, val limit: U64, val now: U64, val cursor: U64,
           val serial: U64, val actors: Buf<Actor>, val links: Buf<Link>,
           val inbox: Buf<Signal>, val wire: Buf<Frame>, val watching: Buf<Signal>,
-          val observers: Buf<Signal>)
+          val observers: Buf<Signal>, val retiring: Buf<Signal>)
 
 fun node(id: U64, peers: U64, session: U64, limit: U64): Node {
   var links = Buf<Link>()
-  if (id > 0u64 && id <= peers && peers <= 256u64 && session > 0u64 &&
-      limit > 0u64 && limit <= 4096u64 && peers * limit <= 8192u64) {
+  if (configured(id, peers, session, limit)) {
     for (i in 0u64 until peers) { links.push(Link(true, 0u64, 0u64)) }
   }
   Node(id, session, limit, 0u64, 0u64, 0u64, Buf<Actor>(), links,
-       Buf<Signal>(), Buf<Frame>(), Buf<Signal>(), Buf<Signal>())
+       Buf<Signal>(), Buf<Frame>(), Buf<Signal>(), Buf<Signal>(), Buf<Signal>())
 }
 
 fun home(pid: U64): U64 = pid / STRIDE
 fun slot(pid: U64): U64 = pid % STRIDE
-fun localPid(n: &Node, number: U64): U64 = n.id * STRIDE + number
+fun localPid(n: &Node, number: U64): U64 = pidOf(n.id, number)
 fun validPid(n: &Node, pid: U64): Bool =
-  home(pid) > 0u64 && home(pid) <= n.links.len && slot(pid) > 0u64 && slot(pid) <= 4096u64
+  addressable(n.links.len, pid)
 
 fun alive(n: &Node, pid: U64): Bool =
   home(pid) == n.id && slot(pid) > 0u64 && slot(pid) <= n.actors.len && n.actors[slot(pid)-1u64].alive
 
 fun spawnActor(n: &mut Node): U64 {
-  if (n.links.len == 0u64 || n.actors.len >= 4096u64) { return 0u64 }
-  n.actors.push(Actor(true, false, ANY, NEVER))
+  if (!canSpawn(n.links.len, n.actors.len)) { return 0u64 }
+  n.actors.push(Actor(true, false, ANY, NEVER, 0u64))
   localPid(n, n.actors.len)
 }
 
 fun advance(n: &mut Node, tick: U64): U64 {
-  if (tick < n.now || tick == NEVER) { return INVALID }
+  if (!clockAllowed(n.now, tick)) { return INVALID }
   n.now = tick
   OK
 }
 
 fun emptySignal(): Signal = Signal(0u64, 0u64, 0u64, ANY, 0u64, 0u64)
 fun matches(filter: U64, tag: U64): Bool = filter == ANY || filter == tag
-fun arm(n: &mut Node, pid: U64, tag: U64, deadline: U64): U64 {
+fun arm(n: &mut Node, pid: U64, tag: U64, deadline: U64): U64 =
+  armReceive(n, pid, tag, deadline, 0u64)
+
+// A DOWN may already be queued. No live subscription is required to wait
+// for a particular reference, and a deadline never withdraws a monitor.
+fun armDown(n: &mut Node, pid: U64, ref: U64, deadline: U64): U64 =
+  if (ref == 0u64) { INVALID } else { armReceive(n, pid, DOWN, deadline, ref) }
+
+private fun armReceive(n: &mut Node, pid: U64, tag: U64, deadline: U64, ref: U64): U64 {
   if (!alive(n, pid)) { return INVALID }
   val i = slot(pid) - 1u64
   if (n.actors[i].waiting) { return BLOCKED }
-  n.actors[i] = Actor(true, true, tag, deadline)
+  n.actors[i] = Actor(true, true, tag, deadline, ref)
   OK
 }
 
 private fun erase(q: &mut Buf<Signal>, at: U64) {
   val last = q.len - 1u64
-  for (i in at until last) { q[i] = q[i + 1u64] }
+  for (i in at until last) { q[i] = q[sourceIndex(i, at)] }
   q.truncate(last)
+}
+
+private fun firstMatch(n: &Node, pid: U64, a: Actor): U64 {
+  for (j in 0u64 until n.inbox.len) {
+    val m = n.inbox[j]
+    if (selectable(pid, a.tag, m.dst, m.tag) && referenceMatches(a.monitorRef, m.ref)) {
+      return j
+    }
+  }
+  n.inbox.len
+}
+
+// Absolute owner time. Recompute after every external input. Socket
+// readiness and outbound work are separate concerns of the host.
+fun nextWake(n: &Node): U64 {
+  var wake = NEVER
+  for (i in 0u64 until n.actors.len) {
+    val a = n.actors[i]
+    if (a.waiting) {
+      val found = firstMatch(n, localPid(n, i + 1u64), a) < n.inbox.len
+      wake = earlierWake(wake, n.now, a.untilTick, found)
+      if (wake == n.now) { return wake }
+    }
+  }
+  wake
 }
 
 // One turn resumes at most one waiting actor. Search the existing mailbox
 // before checking the deadline, including zero-timeout receives.
 fun step(n: &mut Node): ResultStep {
   for (offset in 0u64 until n.actors.len) {
-    val i = (n.cursor + offset) % n.actors.len
+    val i = scanIndex(n.cursor, offset, n.actors.len)
     val a = n.actors[i]
     if (a.waiting) {
       val pid = localPid(n, i + 1u64)
-      for (j in 0u64 until n.inbox.len) {
-        val m = n.inbox[j]
-        if (m.dst == pid && matches(a.tag, m.tag)) {
-          erase(n.inbox, j)
-          n.actors[i] = Actor(true, false, ANY, NEVER)
-          n.cursor = i + 1u64
-          return ResultStep(OK, m)
-        }
-      }
-      if (a.untilTick <= n.now) {
-        n.actors[i] = Actor(true, false, ANY, NEVER)
+      val matchAt = firstMatch(n, pid, a)
+      val status = receiveStatus(matchAt < n.inbox.len, n.now, a.untilTick)
+      if (status != IDLE) {
+        n.actors[i] = Actor(true, false, ANY, NEVER, 0u64)
         n.cursor = i + 1u64
-        return ResultStep(TIMEOUT, Signal(0u64, 0u64, pid, a.tag, 0u64, 0u64))
+        if (status == TIMEOUT) {
+          return ResultStep(TIMEOUT, Signal(0u64, 0u64, pid, a.tag, 0u64, 0u64))
+        }
+        val m = n.inbox[matchAt]
+        erase(n.inbox, matchAt)
+        return ResultStep(OK, m)
       }
     }
   }
@@ -110,27 +141,33 @@ fun step(n: &mut Node): ResultStep {
 private fun watchIndex(q: &Buf<Signal>, watcher: U64, target: U64, ref: U64): U64 {
   for (i in 0u64 until q.len) {
     val w = q[i]
-    if (w.src == watcher && w.dst == target && w.ref == ref) { return i }
+    if (sameWatch(w.src, w.dst, w.ref, watcher, target, ref)) { return i }
   }
   q.len
 }
 
-private fun pending(n: &Node, peer: U64, dataOnly: Bool): U64 {
+// Partition the control budget so crossing WATCHs never need each
+// other's request slots. A WATCH reserves its CANCEL. A remote observer
+// reserves a single reply, either DIED or CANCELLED, never both.
+private fun pending(n: &Node, peer: U64, kind: U64): U64 {
   var count = 0u64
   for (i in 0u64 until n.wire.len) {
     val m = n.wire[i].signal
-    if (home(m.dst) == peer && (m.kind == DATA) == dataOnly) { count = count + 1u64 }
+    if (home(m.dst) == peer && m.kind == kind) { count = count + 1u64 }
   }
   count
 }
 
-// Data and control have independent capacity but share ordering. Reserve
-// one future CANCEL or DOWN for each remote watch at its respective end.
-private fun controlUsed(n: &Node, peer: U64): U64 {
-  var used = pending(n, peer, false)
+private fun requests(n: &Node, peer: U64): U64 {
+  var used = pending(n, peer, WATCH) + pending(n, peer, CANCEL)
   for (i in 0u64 until n.watching.len) {
     if (home(n.watching[i].dst) == peer) { used = used + 1u64 }
   }
+  used
+}
+
+private fun replies(n: &Node, peer: U64): U64 {
+  var used = pending(n, peer, DIED) + pending(n, peer, CANCELLED)
   for (i in 0u64 until n.observers.len) {
     if (home(n.observers[i].src) == peer) { used = used + 1u64 }
   }
@@ -150,7 +187,7 @@ private fun enqueue(n: &mut Node, m: Signal): U64 {
   for (i in 0u64 until n.inbox.len) {
     if (n.inbox[i].dst == m.dst && n.inbox[i].kind == DATA) { count = count + 1u64 }
   }
-  if (count >= n.limit || n.inbox.len >= 65536u64) { return BLOCKED }
+  if (!dataSpace(count, n.inbox.len, n.limit)) { return BLOCKED }
   n.inbox.push(m)
   OK
 }
@@ -162,7 +199,7 @@ fun send(n: &mut Node, src: U64, dst: U64, tag: U64, value: U64): U64 {
   if (peer == n.id) { return enqueue(n, m) }
   val link = n.links[peer - 1u64]
   if (!link.connected) { return OFFLINE }
-  if (link.issued >= NEVER - 4u64 * n.limit || pending(n, peer, true) >= n.limit) { return BLOCKED }
+  if (!issueSpace(link.issued, n.limit) || pending(n, peer, DATA) >= n.limit) { return BLOCKED }
   queueRemote(n, m)
   OK
 }
@@ -180,16 +217,16 @@ private fun notifyDown(n: &mut Node, w: Signal, reason: U64) {
 
 // Zero is failure. A successful watch reserves space for one terminal notice.
 fun monitor(n: &mut Node, watcher: U64, target: U64): U64 {
-  if (!alive(n, watcher) || !validPid(n, target) || n.serial == NEVER) { return 0u64 }
-  var used = n.watching.len
+  if (!alive(n, watcher) || !validPid(n, target)) { return 0u64 }
+  var used = n.watching.len + n.retiring.len
   for (i in 0u64 until n.inbox.len) {
     if (n.inbox[i].kind == DIED) { used = used + 1u64 }
   }
-  if (used >= n.limit) { return 0u64 }
+  if (!watchSpace(used, n.limit, n.serial)) { return 0u64 }
   val peer = home(target)
   val link = n.links[peer - 1u64]
-  if (peer != n.id && link.connected && (controlUsed(n, peer) + 2u64 > 4u64 * n.limit ||
-      link.issued >= NEVER - 4u64 * n.limit)) { return 0u64 }
+  if (peer != n.id && link.connected && (!requestSpace(requests(n, peer), n.limit) ||
+      !issueSpace(link.issued, n.limit))) { return 0u64 }
   n.serial = n.serial + 1u64
   val w = Signal(WATCH, watcher, target, ANY, 0u64, n.serial)
   n.watching.push(w)
@@ -200,9 +237,46 @@ fun monitor(n: &mut Node, watcher: U64, target: U64): U64 {
   n.serial
 }
 
+// A remote withdrawal uses the same cancellation slot as watcher exit.
+// Retain the credit until settlement, even when the watcher stays alive.
+private fun withdraw(n: &mut Node, index: U64) {
+  val w = n.watching[index]
+  erase(n.watching, index)
+  if (home(w.dst) == n.id) {
+    val i = watchIndex(n.observers, w.src, w.dst, w.ref)
+    if (i < n.observers.len) { erase(n.observers, i) }
+  } else {
+    n.retiring.push(w)
+    queueRemote(n, Signal(CANCEL, w.src, w.dst, ANY, 0u64, w.ref))
+  }
+}
+
+// Equivalent to the info option for valid references. A false return
+// can still flush an already delivered notice. Never alter another PID.
+fun demonitor(n: &mut Node, watcher: U64, ref: U64, flush: Bool): Bool {
+  if (!alive(n, watcher) || ref == 0u64) { return false }
+  for (i in 0u64 until n.watching.len) {
+    val w = n.watching[i]
+    if (ownsReference(watcher, ref, w.src, w.ref)) {
+      withdraw(n, i)
+      return true
+    }
+  }
+  if (flush) {
+    for (i in 0u64 until n.inbox.len) {
+      val m = n.inbox[i]
+      if (m.kind == DIED && ownsReference(watcher, ref, m.dst, m.ref)) {
+        erase(n.inbox, i)
+        break
+      }
+    }
+  }
+  false
+}
+
 fun stopActor(n: &mut Node, pid: U64): U64 {
   if (!alive(n, pid)) { return INVALID }
-  n.actors[slot(pid) - 1u64] = Actor(false, false, ANY, NEVER)
+  n.actors[slot(pid) - 1u64] = Actor(false, false, ANY, NEVER, 0u64)
   var i = n.inbox.len
   while (i > 0u64) decreases (i) {
     i = i - 1u64
@@ -211,11 +285,7 @@ fun stopActor(n: &mut Node, pid: U64): U64 {
   i = n.watching.len
   while (i > 0u64) decreases (i) {
     i = i - 1u64
-    val w = n.watching[i]
-    if (w.src == pid) {
-      erase(n.watching, i)
-      if (home(w.dst) != n.id) { queueRemote(n, Signal(CANCEL, pid, w.dst, ANY, 0u64, w.ref)) }
-    }
+    if (n.watching[i].src == pid) { withdraw(n, i) }
   }
   i = n.observers.len
   while (i > 0u64) decreases (i) {
@@ -240,7 +310,7 @@ fun front(n: &Node, peer: U64): Frame {
 
 private fun removeFrame(n: &mut Node, index: U64) {
   val last = n.wire.len - 1u64
-  for (i in index until last) { n.wire[i] = n.wire[i + 1u64] }
+  for (i in index until last) { n.wire[i] = n.wire[sourceIndex(i, index)] }
   n.wire.truncate(last)
 }
 
@@ -261,17 +331,12 @@ fun sequence(last: U64, seq: U64): U64 =
 
 fun userTag(tag: U64): Bool = tag != ANY && tag != DOWN
 
-fun wellFormed(m: Signal): Bool {
-  if (m.kind == DATA) { return m.ref == 0u64 && userTag(m.tag) }
-  if (m.ref == 0u64) { return false }
-  if (m.kind == DIED) { return m.tag == DOWN && (m.value == NORMAL || m.value == NOPROC) }
-  (m.kind == WATCH || m.kind == CANCEL) && m.tag == ANY && m.value == 0u64
-}
+fun wellFormed(m: Signal): Bool = validFields(m.kind, m.tag, m.value, m.ref)
 
 fun acceptFrame(n: &mut Node, peer: U64, f: Frame): U64 {
   val m = f.signal
-  if (f.session != n.session || peer == n.id || home(m.src) != peer || home(m.dst) != n.id ||
-      !validPid(n, m.src) || !validPid(n, m.dst) || !wellFormed(m)) { return INVALID }
+  if (!validRoute(n.session, n.id, n.links.len, peer, f.session, m.src, m.dst) ||
+      !wellFormed(m)) { return INVALID }
   val index = peer - 1u64
   val l = n.links[index]
   if (!l.connected) { return OFFLINE }
@@ -280,18 +345,29 @@ fun acceptFrame(n: &mut Node, peer: U64, f: Frame): U64 {
   if (m.kind == DATA) {
     if (enqueue(n, m) != OK) { return BLOCKED }
   } else if (m.kind == WATCH) {
-    if (controlUsed(n, peer) >= 4u64 * n.limit || l.issued >= NEVER - 4u64 * n.limit) { return BLOCKED }
+    // Compliant peers share a credit limit. A broken credit contract or
+    // exhausted counter cannot recover by retrying a blocked FIFO head.
+    if (!replySpace(replies(n, peer), n.limit) || !issueSpace(l.issued, n.limit)) { return INVALID }
     if (watchIndex(n.observers, m.src, m.dst, m.ref) < n.observers.len) { return INVALID }
     if (alive(n, m.dst)) { n.observers.push(m) } else { notifyDown(n, m, NOPROC) }
   } else if (m.kind == CANCEL) {
     val i = watchIndex(n.observers, m.src, m.dst, m.ref)
-    if (i < n.observers.len) { erase(n.observers, i) }
+    // If the target already exited, its earlier DIED settles the credit.
+    if (i < n.observers.len) {
+      erase(n.observers, i)
+      queueRemote(n, Signal(CANCELLED, m.dst, m.src, ANY, 0u64, m.ref))
+    }
   } else {
     val i = watchIndex(n.watching, m.dst, m.src, m.ref)
-    if (i < n.watching.len) {
+    val retired = watchIndex(n.retiring, m.dst, m.src, m.ref)
+    val action = settlement(i < n.watching.len, retired < n.retiring.len, m.kind)
+    if (action == INVALID) { return INVALID }
+    if (action == DELIVER_DOWN) {
       erase(n.watching, i)
       n.inbox.push(m)
-    } else if (alive(n, m.dst)) { return INVALID }
+    } else {
+      erase(n.retiring, retired)
+    }
   }
   // A watch for a dead actor may itself have sent a reply.
   n.links[index] = Link(true, n.links[index].issued, f.seq)
@@ -314,6 +390,11 @@ fun disconnect(n: &mut Node, peer: U64): U64 {
   while (i > 0u64) decreases (i) {
     i = i - 1u64
     if (home(n.observers[i].src) == peer) { erase(n.observers, i) }
+  }
+  i = n.retiring.len
+  while (i > 0u64) decreases (i) {
+    i = i - 1u64
+    if (home(n.retiring[i].dst) == peer) { erase(n.retiring, i) }
   }
   i = n.watching.len
   while (i > 0u64) decreases (i) {

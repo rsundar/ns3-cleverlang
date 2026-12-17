@@ -11,7 +11,10 @@ fun transfer(src: &mut Node, dst: &mut Node, fault: U64): U64 {
   if (fault == 1u64) { bytes[0u64] = 0u8 }
   if (fault == 2u64) { bytes[8u64] = 0u8 }
   if (fault == 3u64) { bytes.truncate(71u64) }
-  if (fault == 4u64) { bytes[16u64] = bytes[16u64] +% 1u8 }
+  if (fault == 4u64) { bytes = encodeFrame(Frame(f.session, f.seq + 1u64, f.signal)) }
+  if (fault == 6u64) { bytes[0u64] = 1u8 } // pre-credit protocol
+  if (fault == 7u64) { bytes[24u64] = 255u8 }
+  if (fault == 8u64) { bytes[36u64] = 0u8 } // invalid source node
   val decoded = decodeFrame(bytes)
   val r = acceptFrame(dst, src.id, decoded)
   if (r != OK) { return r }
@@ -30,6 +33,10 @@ fun act(n: &mut Node, other: &mut Node, op: U64, p: U64, q: U64, x: U64, y: U64)
     else if (op == 7u64) { monitor(n, p, q) }
     else if (op == 8u64) { stopActor(n, p) }
     else if (op == 9u64) { disconnect(n, other.id) }
+    else if (op == 11u64) { if (demonitor(n, p, q, x != 0u64)) { 1u64 } else { 0u64 } }
+    else if (op == 12u64) { armDown(n, p, q, x) }
+    // Read the executable abstraction to check simulation of actual steps.
+    else if (op == 10u64) { creditNext(p.truncU8(), q.truncU8()).toU64() }
     else { INVALID }
   ResultStep(code, emptySignal())
 }
@@ -47,6 +54,10 @@ fun observe(b: &mut Buf<U8>, n: &Node) {
 }
 
 fun main(io: &mut Io) {
+  if (io.args.len() == 2u64) {
+    if (boundaries() && socketChecks(io.net)) { io.out.println(b"socket checks passed") }
+    return
+  }
   if (io.args.len() > 0u64) {
     var cfg = Bytes.zeros(8u64)
     if (io.inp.read(cfg) != 8u64) { return }
@@ -69,6 +80,7 @@ fun main(io: &mut Io) {
   }
   var a = node(1u64, 2u64, 7u64, 2u64)
   var b = node(2u64, 2u64, 7u64, 2u64)
+  var detailed = false
   var cmd = Bytes.zeros(48u64)
   for (index in 0u64 until 1000000u64) {
     if (io.inp.read(cmd) != 48u64) { return }
@@ -79,6 +91,7 @@ fun main(io: &mut Io) {
     val x = readWord(cmd, 32u64)
     val y = readWord(cmd, 40u64)
     if (op == 0u64) {
+      detailed = q == 1u64
       a = node(1u64, 2u64, 7u64, p)
       b = node(2u64, 2u64, 7u64, p)
     } else {
@@ -93,6 +106,10 @@ fun main(io: &mut Io) {
       pushWord(row, r.signal.ref)
       observe(row, a)
       observe(row, b)
+      if (detailed) {
+        snapshot(row, a)
+        snapshot(row, b)
+      }
       io.out.write(row)
     }
   }

@@ -6,8 +6,10 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "actors"))
 CLEVER = os.environ.get("CLEVER") or shutil.which("clever") or str(Path.home() / ".clever/bin/clever")
 PROFILES = ("fixture", "grid", "random")
 FIXTURE = b"0 0\n"
@@ -83,14 +85,14 @@ def verify(tmp, replay, steps=False, scenario=None):
     else:
         if not steps:
             prove(tmp)
-            from actors.check import check_actors
-            check_actors(tmp, CLEVER, ROOT)
+            from conformance.check import check_actors
+            check_actors(tmp, CLEVER)
         corpus = FIXTURE + b"".join(f"1 {i}\n".encode() for i in range(729))
         corpus += b"".join(f"2 {i}\n".encode() for i in [*range(1024), 2**31, 2**32 - 1])
     build(tmp)
     reference = compare(tmp / "acceptance", "serial", corpus)
     if not steps and not replay:
-        from actors.check import check_mailboxes
+        from mailboxes import check_mailboxes
         check_mailboxes(tmp, reference)
     check_steps(tmp, CLEVER, ROOT, corpus=corpus, reference=reference, compare=compare,
                 replay=bool(replay))
@@ -127,7 +129,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="ns3-dst-") as path:
         args = parser.parse_args()
         if args.actors or args.actor_scenario:
-            from actors.check import check_actors
-            check_actors(Path(path), CLEVER, ROOT, args.actor_scenario)
+            from conformance.check import check_actors
+            check_actors(Path(path), CLEVER, args.actor_scenario)
         else:
             verify(Path(path), args.replay, args.steps, args.scenario)

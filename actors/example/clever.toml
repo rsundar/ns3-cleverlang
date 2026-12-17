@@ -1,0 +1,5 @@
+[package]
+name = "consumer"
+
+[deps]
+actors = { path = ".." }

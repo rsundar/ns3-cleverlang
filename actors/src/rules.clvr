@@ -1,0 +1,74 @@
+package actors
+
+// Word-level decisions shared by the live and scripted transports. Keep
+// owner state and control effects in node.clvr. See the kernel laws in
+// conformance/rules.clvr for the preconditions on each transition.
+fun configured(id: U64, peers: U64, session: U64, limit: U64): Bool =
+  id > 0u64 && id <= peers && peers <= 256u64 && session > 0u64 &&
+  limit > 0u64 && limit <= 4096u64 && peers * limit <= 8192u64
+
+fun pidOf(id: U64, number: U64): U64 = id * STRIDE + number
+fun addressable(peers: U64, pid: U64): Bool =
+  home(pid) > 0u64 && home(pid) <= peers && slot(pid) > 0u64 && slot(pid) <= 4096u64
+fun canSpawn(peers: U64, count: U64): Bool = peers != 0u64 && count < 4096u64
+
+fun clockAllowed(now: U64, tick: U64): Bool = tick >= now && tick != NEVER
+fun receiveStatus(found: Bool, now: U64, deadline: U64): U64 =
+  if (found) { OK } else if (deadline <= now) { TIMEOUT } else { IDLE }
+
+// cursor <= count, offset < count. At most one wrap is needed.
+fun scanIndex(cursor: U64, offset: U64, count: U64): U64 =
+  if (cursor + offset >= count) { cursor + offset - count } else { cursor + offset }
+fun selectable(pid: U64, filter: U64, dest: U64, tag: U64): Bool =
+  pid == dest && matches(filter, tag)
+
+// Slot of the original element at output position i after erasing 'at'.
+fun sourceIndex(i: U64, at: U64): U64 = if (i < at) { i } else { i + 1u64 }
+
+fun dataSpace(count: U64, total: U64, limit: U64): Bool =
+  count < limit && total < 65536u64
+
+// Each local subscription holds one credit until its notice is consumed,
+// its remote cancellation is confirmed or the session ends.
+fun watchSpace(used: U64, limit: U64, serial: U64): Bool =
+  used < limit && serial != NEVER
+fun requestSpace(used: U64, limit: U64): Bool = used + 2u64 <= 3u64 * limit
+fun replySpace(used: U64, limit: U64): Bool = used < limit
+fun issueSpace(issued: U64, limit: U64): Bool = issued < NEVER - 4u64 * limit
+
+fun sameWatch(src: U64, dst: U64, ref: U64, watcher: U64, target: U64, token: U64): Bool =
+  src == watcher && dst == target && ref == token
+
+fun validRoute(session: U64, local: U64, peers: U64, peer: U64,
+               epoch: U64, src: U64, dst: U64): Bool =
+  epoch == session && peer != local && home(src) == peer && home(dst) == local &&
+  addressable(peers, src) && addressable(peers, dst)
+
+fun validFields(kind: U64, tag: U64, value: U64, ref: U64): Bool =
+  if (kind == DATA) { ref == 0u64 && userTag(tag) }
+  else if (ref == 0u64) { false }
+  else if (kind == DIED) { tag == DOWN && (value == NORMAL || value == NOPROC) }
+  else { (kind == WATCH || kind == CANCEL || kind == CANCELLED) && tag == ANY && value == 0u64 }
+
+fun transferSize(done: U64, chunk: U64): U64 =
+  if (chunk < FRAME_SIZE - done) { chunk } else { FRAME_SIZE - done }
+fun validProgress(size: U64, requested: U64): Bool = size > 0u64 && size <= requested
+
+// On receipt of a terminal reply the owner has either an active watch,
+// an outstanding cancellation or neither. Ambiguity must fail closed.
+const DELIVER_DOWN: U64 = 1u64
+const RELEASE_ONLY: U64 = 2u64
+fun settlement(active: Bool, retiring: Bool, kind: U64): U64 =
+  if (active && !retiring && kind == DIED) { DELIVER_DOWN }
+  else if (retiring && !active && (kind == DIED || kind == CANCELLED)) { RELEASE_ONLY }
+  else { INVALID }
+
+fun referenceMatches(wanted: U64, actual: U64): Bool =
+  wanted == 0u64 || wanted == actual
+
+fun ownsReference(pid: U64, ref: U64, owner: U64, token: U64): Bool =
+  ref != 0u64 && pid == owner && ref == token
+
+fun earlierWake(previous: U64, now: U64, deadline: U64, found: Bool): U64 =
+  if (receiveStatus(found, now, deadline) != IDLE) { now }
+  else if (deadline < previous) { deadline } else { previous }

@@ -1,19 +1,23 @@
 package actors
 
 // Plain fixed-size frames. U64 fields in little endian, including version.
-const VERSION: U64 = 1u64
+const VERSION: U64 = 2u64
 const FRAME_SIZE: U64 = 72u64
+
+fun lowByte(word: U64): U8 = word.truncU8()
+fun restBytes(word: U64): U64 = word / 256u64
+fun joinByte(high: U64, low: U8): U64 = high * 256u64 + low.toU64()
 
 fun pushWord(b: &mut Buf<U8>, word: U64) {
   var v = word
   for (i in 0u64 until 8u64) {
-    b.push(v.truncU8())
-    v = v / 256u64
+    b.push(lowByte(v))
+    v = restBytes(v)
   }
 }
 fun readWord(b: &Bytes, offset: U64): U64 {
   var v = 0u64
-  for (i in 0u64 until 8u64) { v = v * 256u64 + b[offset + (7u64-i)].toU64() }
+  for (i in 0u64 until 8u64) { v = joinByte(v, b[offset + (7u64-i)]) }
   v
 }
 

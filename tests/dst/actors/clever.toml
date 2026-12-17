@@ -1,5 +1,0 @@
-[package]
-name = "actortest"
-
-[deps]
-actors = { path = "../../../actors" }

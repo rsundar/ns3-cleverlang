@@ -1,0 +1,23 @@
+package consumer
+import actors.*
+
+// Handlers, clocks, and I/O policy belong to the embedder. This example
+// has no host capabilities and can be used as an extraction smoke test.
+export fun exchange(): Bool {
+  var n = node(1u64, 1u64, 17u64, 3u64)
+  val client = spawnActor(n)
+  val server = spawnActor(n)
+  val ref = monitor(n, client, server)
+  if (ref == 0u64 || arm(n, server, 10u64, NEVER) != OK ||
+      armDown(n, client, ref, 42u64) != OK || nextWake(n) != 42u64) { return false }
+  if (send(n, client, server, 10u64, 40u64) != OK || nextWake(n) != 0u64) { return false }
+  val request = step(n)
+  if (request.status != OK || request.signal.dst != server) { return false }
+  if (send(n, server, client, 20u64, request.signal.value + 2u64) != OK ||
+      nextWake(n) != 42u64 || stopActor(n, server) != OK) { return false }
+  val notice = step(n)
+  if (notice.status != OK || notice.signal.ref != ref || notice.signal.value != NORMAL ||
+      arm(n, client, ANY, 0u64) != OK) { return false }
+  val answer = step(n)
+  answer.status == OK && answer.signal.value == 42u64 && nextWake(n) == NEVER
+}

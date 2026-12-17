@@ -1,0 +1,39 @@
+package actortest
+import actors.*
+
+law reference_exact(wanted: U64, actual: U64):
+  wanted == 0u64 || referenceMatches(wanted, actual) == (actual == wanted)
+  proof by bv
+
+law ordinary_receive(actual: U64):
+  referenceMatches(0u64, actual)
+  proof by bv
+
+law withdrawal_key(pid: U64, token: U64, other: U64, ref: U64):
+  ownsReference(pid, token, other, ref) == (pid == other && token == ref && ref > 0u64)
+  proof by bv
+
+law flush_isolated(pid: U64, other: U64, ref: U64, token: U64):
+  !ownsReference(pid, ref, other, token) || (referenceMatches(ref, token) && pid == other)
+  proof by bv
+
+// The empty fold starts at NEVER. The previous bound is at least now.
+law wake_inductive(prev: U64, now: U64, deadline: U64, found: Bool):
+  prev < now || (earlierWake(prev, now, deadline, found) >= now &&
+                 earlierWake(prev, now, deadline, found) <= prev)
+  proof by bv
+
+law wake_ready(prev: U64, now: U64, deadline: U64, found: Bool):
+  prev < now || (earlierWake(prev, now, deadline, found) == now) ==
+    (prev == now || found || deadline <= now)
+  proof by bv
+
+law wake_minimum(prev: U64, now: U64, deadline: U64):
+  deadline <= now || earlierWake(prev, now, deadline, false) ==
+    (if (prev <= deadline) { prev } else { deadline })
+  proof by bv
+
+law wake_order(now: U64, a: U64, b: U64, x: Bool, y: Bool):
+  earlierWake(earlierWake(NEVER, now, a, x), now, b, y) ==
+  earlierWake(earlierWake(NEVER, now, b, y), now, a, x)
+  proof by bv

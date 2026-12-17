@@ -14,11 +14,10 @@ fun pump(n: &mut Node, net: &mut Net, s: &mut Stream, chunk: U64): U64 {
   val head = front(n, s.peer)
   if (head.seq != 0u64) {
     val bytes = encodeFrame(head)
-    val remaining = FRAME_SIZE - s.written
-    val count = if (chunk < remaining) { chunk } else { remaining }
+    val count = transferSize(s.written, chunk)
     val size = net.send(s.handle, bytes.sub(s.written, count))
     if (size != netAgain) {
-      if (size == 0u64 || size > count) { disconnect(n, s.peer); return OFFLINE }
+      if (!validProgress(size, count)) { disconnect(n, s.peer); return OFFLINE }
       s.written = s.written + size
       if (s.written == FRAME_SIZE) {
         sent(n, s.peer, head.seq)
@@ -28,11 +27,10 @@ fun pump(n: &mut Node, net: &mut Net, s: &mut Stream, chunk: U64): U64 {
     }
   }
   if (s.have < FRAME_SIZE) {
-    val remaining = FRAME_SIZE - s.have
-    val count = if (chunk < remaining) { chunk } else { remaining }
+    val count = transferSize(s.have, chunk)
     val size = net.recv(s.handle, s.input.sub(s.have, count))
     if (size != netAgain) {
-      if (size == 0u64 || size > count) {
+      if (!validProgress(size, count)) {
         disconnect(n, s.peer)
         return if (s.have == 0u64) { OFFLINE } else { INVALID }
       }

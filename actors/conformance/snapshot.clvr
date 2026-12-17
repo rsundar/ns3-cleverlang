@@ -1,0 +1,52 @@
+package actortest
+import actors.*
+
+// Canonical two-node test representation. The model uses separate FIFO
+// mailboxes. Physical interleaving of different inboxes is unobservable.
+private fun signalWords(b: &mut Buf<U8>, m: Signal) {
+  pushWord(b, m.kind)
+  pushWord(b, m.src)
+  pushWord(b, m.dst)
+  pushWord(b, m.tag)
+  pushWord(b, m.value)
+  pushWord(b, m.ref)
+}
+
+private fun subscriptions(b: &mut Buf<U8>, items: &Buf<Signal>) {
+  pushWord(b, items.len)
+  for (i in 0u64 until items.len) { signalWords(b, items[i]) }
+}
+
+fun snapshot(b: &mut Buf<U8>, n: &Node) {
+  pushWord(b, n.id)
+  pushWord(b, n.session)
+  pushWord(b, n.limit)
+  pushWord(b, n.cursor)
+  pushWord(b, n.serial)
+  pushWord(b, n.actors.len)
+  pushWord(b, nextWake(n))
+  for (i in 0u64 until n.actors.len) {
+    val a = n.actors[i]
+    pushWord(b, if (a.alive) { 1u64 } else { 0u64 })
+    pushWord(b, if (a.waiting) { 1u64 } else { 0u64 })
+    pushWord(b, a.tag)
+    pushWord(b, a.untilTick)
+    pushWord(b, a.monitorRef)
+    val pid = localPid(n, i + 1u64)
+    for (j in 0u64 until n.inbox.len) {
+      if (n.inbox[j].dst == pid) { signalWords(b, n.inbox[j]) }
+    }
+    pushWord(b, 0u64) // end of this mailbox, outside the signal domain
+  }
+  subscriptions(b, n.watching)
+  subscriptions(b, n.observers)
+  subscriptions(b, n.retiring)
+  pushWord(b, n.links.len)
+  for (i in 0u64 until n.links.len) {
+    val link = n.links[i]
+    pushWord(b, if (link.connected) { 1u64 } else { 0u64 })
+    pushWord(b, link.issued)
+    pushWord(b, link.accepted)
+  }
+  for (i in 0u64 until n.wire.len) { b.append(encodeFrame(n.wire[i])) }
+}

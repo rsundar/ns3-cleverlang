@@ -1,0 +1,132 @@
+package actortest
+import actors.*
+
+// One remote watch in an intact session. Count the unique obligation in
+// transit or at the target, separately from the observer's credit. State
+// bits also distinguish a DOWN already consumed from a retired monitor.
+// Bit positions: 0 active, 1 retiring, 2 queued WATCH, 3 observer,
+// 4 DIED in flight, 5 CANCELLED in flight, 6 inbox DOWN, 7 consumed.
+// The initial state is 5. Zero is a released credit without notification.
+fun has(s: U8, bit: U8): Bool = (s & bit) != 0u8
+
+fun creditInvariant(s: U8): Bool {
+  val obligation = s & 60u8
+  val one = obligation != 0u8 && (obligation & (obligation -% 1u8)) == 0u8
+  val pending = (s & 3u8) == 1u8 || (s & 3u8) == 2u8
+  s == 0u8 || s == 64u8 || s == 128u8 ||
+    (pending && one && (s & 192u8) == 0u8 && (!has(s, 32u8) || has(s, 2u8)))
+}
+
+// Erase unrelated messages, blocked actions and redundant CANCELs. Losing
+// the link here means the watcher has observed the disconnect. Superseded
+// frames are then outside this reference's session.
+fun creditNext(s: U8, op: U8): U8 {
+  val live = has(s, 1u8)
+  val retiring = has(s, 2u8)
+  val owner = s & 3u8
+  val notice = if (live) { 64u8 } else { 0u8 }
+  if (op == 1u8 && has(s, 4u8)) { owner | 8u8 } // install
+  else if (op == 2u8 && (has(s, 4u8) || has(s, 8u8))) { owner | 16u8 } // absent or exit
+  else if ((op == 3u8 || op == 8u8 || op == 9u8) && live) { (s & 60u8) | 2u8 }
+  // Withdrawal without flush preserves an existing notice.
+  else if (op == 9u8 && s == 64u8) { 0u8 }
+  else if (op == 4u8 && retiring && has(s, 8u8)) { owner | 32u8 } // cancel
+  else if (op == 5u8 && (has(s, 16u8) || has(s, 32u8))) {
+    val kind = if (has(s, 16u8)) { DIED } else { CANCELLED }
+    val action = settlement(live, retiring, kind)
+    if (action == DELIVER_DOWN) { 64u8 } else if (action == RELEASE_ONLY) { 0u8 } else { s }
+  }
+  else if (op == 6u8 && owner != 0u8) { notice } // disconnect
+  else if (op == 7u8 && s == 64u8) { 128u8 } // receive
+  else if (op == 3u8 && s == 64u8) { 0u8 } // discard on exit
+  else { s }
+}
+
+fun creditRank(s: U8): U8 {
+  val stage = if (has(s, 4u8)) { 4u8 } else if (has(s, 8u8)) { 3u8 }
+    else if (has(s, 48u8)) { 2u8 } else if (s == 64u8) { 1u8 } else { 0u8 }
+  stage *% 2u8 +% (if (has(s, 1u8)) { 1u8 } else { 0u8 })
+}
+
+law credit_base(): creditInvariant(5u8) proof by decide
+
+law credit_inductive(s: U8, op: U8):
+  !creditInvariant(s) || creditInvariant(creditNext(s, op))
+  proof by bv
+
+law at_most_one_notice(s: U8, op: U8):
+  !(s == 128u8 || s == 0u8) || creditNext(s, op) == s
+  proof by bv
+
+law no_notice_to_retired(s: U8, op: U8):
+  !creditInvariant(s) || !has(s, 2u8) || creditNext(s, op) != 64u8
+  proof by bv
+
+law progress_rank(s: U8, op: U8):
+  !creditInvariant(s) || creditNext(s, op) == s || creditRank(creditNext(s, op)) < creditRank(s)
+  proof by bv
+
+law terminal_reply_releases(s: U8):
+  !creditInvariant(s) || !has(s, 48u8) ||
+    creditNext(s, 5u8) == (if (has(s, 1u8)) { 64u8 } else { 0u8 })
+  proof by bv
+
+fun cancelDrains(): Bool {
+  for (i in 0u64 until 256u64) {
+    val s = i.truncU8()
+    if (creditInvariant(s) && has(s, 2u8)) {
+      val installed = creditNext(s, 1u8)
+      val confirmed = creditNext(installed, 4u8)
+      if (creditNext(confirmed, 5u8) != 0u8) { return false }
+    }
+  }
+  true
+}
+
+law no_stuck_cancellation(): cancelDrains() proof by decide
+
+// Explicit coverage in both directions. Every admitted pattern has a
+// witness of at most four changes, and no other bit pattern is legal.
+fun creditClosure(): Bool {
+  var seen = Buf<U8>()
+  for (i in 0u64 until 256u64) { seen.push(0u8) }
+  seen[5u64] = 1u8
+  var todo = Buf<U8>()
+  todo.push(5u8)
+  var pos = 0u64
+  while (pos < todo.len) decreases (256u64 - pos) {
+    val s = todo[pos]
+    for (op in 1u64 until 10u64) {
+      val t = creditNext(s, op.truncU8())
+      if (seen[t.toU64()] == 0u8) {
+        seen[t.toU64()] = 1u8
+        todo.push(t)
+      }
+    }
+    pos = pos + 1u64
+  }
+  for (i in 0u64 until 256u64) {
+    if ((seen[i] == 1u8) != creditInvariant(i.truncU8())) { return false }
+  }
+  todo.len == 10u64
+}
+
+law credit_coverage(): creditClosure() proof by decide
+
+law withdraw_suppresses(s: U8):
+  !creditInvariant(s) || !has(s, 1u8) ||
+    (has(creditNext(s, 8u8), 2u8) && creditNext(s, 8u8) == creditNext(s, 9u8))
+  proof by bv
+
+law flush_postcondition(s: U8):
+  !creditInvariant(s) || (creditNext(s, 9u8) & 65u8) == 0u8
+  proof by bv
+
+law withdraw_idempotent(s: U8):
+  !creditInvariant(s) ||
+    (creditNext(creditNext(s, 8u8), 8u8) == creditNext(s, 8u8) &&
+     creditNext(creditNext(s, 9u8), 9u8) == creditNext(s, 9u8))
+  proof by bv
+
+law retain_queued(): creditNext(64u8, 8u8) == 64u8 && creditNext(64u8, 9u8) == 0u8
+  proof by decide

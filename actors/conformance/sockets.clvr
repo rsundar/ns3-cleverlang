@@ -1,0 +1,80 @@
+package actortest
+
+import actors.*
+
+// Force every short I/O budget, a retained full frame on a busy inbox,
+// retry without another write, and a complete cancellation handshake.
+private fun blockedStream(net: &mut Net, a: U64, b: U64, chunk: U64): Bool {
+  var sender = node(1u64, 2u64, 42u64, 1u64)
+  var receiver = node(2u64, 2u64, 42u64, 1u64)
+  val p = spawnActor(sender)
+  val q = spawnActor(receiver)
+  var outgoing = stream(2u64, a)
+  var incoming = stream(1u64, b)
+  if (send(receiver, q, q, 3u64, 0u64) != OK ||
+      send(sender, p, q, 9u64, NEVER) != OK) { return false }
+  for (i in 0u64 until 256u64) {
+    pump(sender, net, outgoing, chunk)
+    if (pump(receiver, net, incoming, chunk) == BLOCKED) { break }
+  }
+  if (incoming.have != FRAME_SIZE || outgoing.written != 0u64 || sender.wire.len != 0u64 ||
+      pump(receiver, net, incoming, chunk) != BLOCKED || receiver.links[0u64].accepted != 0u64) {
+    return false
+  }
+  arm(receiver, q, ANY, NEVER)
+  if (step(receiver).signal.tag != 3u64 || pump(receiver, net, incoming, chunk) != OK) { return false }
+  arm(receiver, q, ANY, NEVER)
+  val result = step(receiver)
+  if (result.signal != Signal(DATA, p, q, 9u64, NEVER, 0u64) || incoming.have != 0u64 ||
+      receiver.links[0u64].accepted != 1u64) { return false }
+  if (monitor(sender, p, q) != 1u64 || stopActor(sender, p) != OK) { return false }
+  for (i in 0u64 until 512u64) {
+    pump(sender, net, outgoing, chunk)
+    pump(receiver, net, incoming, chunk)
+    if (sender.retiring.len == 0u64) { break }
+  }
+  sender.retiring.len == 0u64 && receiver.observers.len == 0u64 &&
+    sender.links[1u64].accepted == 1u64 && receiver.links[0u64].accepted == 3u64 &&
+    sender.wire.len == 0u64 && receiver.wire.len == 0u64 && sender.inbox.len == 0u64
+}
+
+// Partial EOF must never publish a prefix. Also test malformed complete
+// frames, which take a different failure path through the live pump.
+private fun badStream(net: &mut Net, a: U64, b: U64, count: U64): Bool {
+  var n = node(2u64, 2u64, 42u64, 1u64)
+  val q = spawnActor(n)
+  var s = stream(1u64, b)
+  val m = Signal(DATA, STRIDE + 1u64, q, 7u64, 8u64, 0u64)
+  var bytes = encodeFrame(Frame(42u64, 1u64, m))
+  if (count == 72u64) { bytes[0u64] = 1u8 }
+  if (count == 73u64) { bytes[8u64] = 41u8 }
+  if (count == 74u64) { bytes[16u64] = 2u8 }
+  val length = if (count < FRAME_SIZE) { count } else { FRAME_SIZE }
+  if (length != 0u64 && net.send(a, bytes.sub(0u64, length)) != length) { return false }
+  if (net.shutdown(a) == fsFail) { return false }
+  for (i in 0u64 until 256u64) {
+    val r = pump(n, net, s, 5u64)
+    if (r != IDLE && r != OK) {
+      val want = if (count == 0u64) { OFFLINE } else if (count == 74u64) { GAP } else { INVALID }
+      return r == want && !n.links[0u64].connected && n.inbox.len == 0u64 &&
+        n.links[0u64].accepted == 0u64 && pump(n, net, s, 1u64) == OFFLINE
+    }
+  }
+  false
+}
+
+fun socketChecks(net: &mut Net): Bool {
+  for (i in 0u64 until 147u64) {
+    val pair = net.pair()
+    if (pair == 0u64) { return false }
+    val a = pair / STRIDE
+    val b = pair % STRIDE
+    val ready = net.setNonBlock(a) != fsFail && net.setNonBlock(b) != fsFail
+    val ok = ready && (if (i < 75u64) { badStream(net, a, b, i) }
+                       else { blockedStream(net, a, b, i - 74u64) })
+    val ca = net.close(a)
+    val cb = net.close(b)
+    if (!ok || ca == fsFail || cb == fsFail) { return false }
+  }
+  true
+}

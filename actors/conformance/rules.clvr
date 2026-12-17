@@ -1,0 +1,212 @@
+package actortest
+import actors.*
+
+// The guards on laws are the representation bounds, not generated examples.
+law spawn_unique(id: U64, n: U64, older: U64):
+  id == 0u64 || id > 256u64 || n >= 4096u64 || older > n ||
+    (pidOf(id, n +% 1u64) > pidOf(id, older) && addressable(id, pidOf(id, n +% 1u64)))
+  proof by bv
+
+law disjoint_owners(a: U64, b: U64, x: U64, y: U64):
+  a == b || a > 256u64 || b > 256u64 || x > 4096u64 || y > 4096u64 ||
+    pidOf(a, x) != pidOf(b, y)
+  proof by bv
+
+law bounded_spawn(peers: U64, count: U64):
+  !canSpawn(peers, count) || (peers > 0u64 && count +% 1u64 <= 4096u64 && count +% 1u64 > count)
+  proof by bv
+
+law monotonic_clock(now: U64, tick: U64):
+  clockAllowed(now, tick) == (now <= tick && tick < NEVER)
+  proof by bv
+
+law deadline_stays_due(now: U64, tick: U64, deadline: U64):
+  !clockAllowed(now, tick) || deadline > now || receiveStatus(false, tick, deadline) == TIMEOUT
+  proof by bv
+
+law receive_priority(now: U64, deadline: U64):
+  receiveStatus(true, now, deadline) == OK &&
+  (receiveStatus(false, now, deadline) == IDLE) == (deadline > now)
+  proof by bv
+
+law no_spurious_timeout(now: U64, deadline: U64, found: Bool):
+  (receiveStatus(found, now, deadline) == TIMEOUT) == (!found && deadline <= now)
+  proof by bv
+
+law infinite_wait(now: U64):
+  now == NEVER || receiveStatus(false, now, NEVER) == IDLE
+  proof by bv
+
+law mailbox_isolation(pid: U64, other: U64, filter: U64, tag: U64):
+  selectable(pid, filter, other, tag) == (pid == other && (filter == ANY || filter == tag))
+  proof by bv
+
+law erase_excludes_removed(n: U64, at: U64, i: U64):
+  at >= n || i >= n -% 1u64 || (sourceIndex(i, at) != at && sourceIndex(i, at) < n)
+  proof by bv
+
+law erase_preserves_fifo(n: U64, at: U64, i: U64, j: U64):
+  at >= n || j >= n -% 1u64 || i >= j || sourceIndex(i, at) < sourceIndex(j, at)
+  proof by bv
+
+law erase_keeps_survivors(n: U64, at: U64, i: U64):
+  at >= n || i >= n || i == at ||
+    sourceIndex(if (i < at) { i } else { i -% 1u64 }, at) == i
+  proof by bv
+
+law scan_bounded(n: U64, cursor: U64, i: U64):
+  n > 4096u64 || cursor > n || i >= n || scanIndex(cursor, i, n) < n
+  proof by bv
+
+law scan_no_repeat(n: U64, cursor: U64, i: U64, j: U64):
+  n > 4096u64 || cursor > n || i >= j || j >= n ||
+    scanIndex(cursor, i, n) != scanIndex(cursor, j, n)
+  proof by bv
+
+// With fixed membership a continuously ready actor at offset j moves
+// strictly closer to the cursor whenever an earlier actor runs.
+law scan_progress(n: U64, cursor: U64, i: U64, j: U64):
+  n > 4096u64 || cursor > n || i >= j || j >= n ||
+    (j -% i -% 1u64 < j &&
+     scanIndex(scanIndex(cursor, i, n) +% 1u64, j -% i -% 1u64, n) == scanIndex(cursor, j, n))
+  proof by bv
+
+law mailbox_bound(count: U64, total: U64, cap: U64):
+  !dataSpace(count, total, cap) ||
+    (count +% 1u64 <= cap && count +% 1u64 > count && total +% 1u64 <= 65536u64)
+  proof by bv
+
+law release_reopens(count: U64, total: U64, cap: U64):
+  count == 0u64 || count > total || total > 65536u64 || count > cap ||
+    dataSpace(count -% 1u64, total -% 1u64, cap)
+  proof by bv
+
+law watch_bound(used: U64, cap: U64, serial: U64):
+  !watchSpace(used, cap, serial) ||
+    (serial +% 1u64 > serial && used +% 1u64 > used && used +% 1u64 <= cap)
+  proof by bv
+
+law watch_key(w: U64, target: U64, ref: U64, x: U64, y: U64, z: U64):
+  sameWatch(w, target, ref, x, y, z) == (ref == z && target == y && w == x)
+  proof by bv
+
+law control_partition(cap: U64, requests: U64, replies: U64):
+  cap > 4096u64 || requests > 12288u64 || replies > cap ||
+    !requestSpace(requests, cap) ||
+    requests +% 2u64 +% replies <= 4u64 *% cap
+  proof by bv
+
+law crossing_watch(cap: U64, requests: U64, replies: U64):
+  cap > 4096u64 || requests > 3u64 *% cap || replies >= cap ||
+    (replySpace(replies, cap) && requests +% replies +% 1u64 <= 4u64 *% cap)
+  proof by bv
+
+law last_sequence_reserved(issued: U64, cap: U64, obligations: U64):
+  cap > 4096u64 || obligations > 4u64 *% cap || !issueSpace(issued, cap) ||
+    (issued +% 1u64 > issued && issued +% 1u64 +% obligations >= issued +% 1u64)
+  proof by bv
+
+law route_isolation(epoch: U64, here: U64, count: U64, peer: U64, wire: U64, src: U64, dst: U64):
+  !validRoute(epoch, here, count, peer, wire, src, dst) ||
+    (wire == epoch && here != peer && home(src) == peer && home(dst) == here &&
+     slot(src) > 0u64 && slot(dst) > 0u64 && peer <= count && here <= count)
+  proof by bv
+
+law data_domain(tag: U64, value: U64, ref: U64):
+  validFields(DATA, tag, value, ref) == (ref == 0u64 && tag > ANY && tag < DOWN)
+  proof by bv
+
+law control_domain(kind: U64, tag: U64, value: U64, ref: U64):
+  kind == DATA || !validFields(kind, tag, value, ref) ||
+    (ref > 0u64 && ((kind == DIED && tag == DOWN && (value == NORMAL || value == NOPROC)) ||
+     ((kind == WATCH || kind == CANCEL || kind == CANCELLED) && tag == ANY && value == 0u64)))
+  proof by bv
+
+law accepted_once(last: U64, seq: U64):
+  sequence(last, seq) != OK || sequence(seq, seq) == STALE
+  proof by bv
+
+law safe_chunk(done: U64, chunk: U64):
+  done >= FRAME_SIZE || chunk == 0u64 ||
+    (transferSize(done, chunk) <= chunk && transferSize(done, chunk) > 0u64 &&
+     transferSize(done, chunk) <= FRAME_SIZE -% done)
+  proof by bv
+
+law strict_fragment_progress(done: U64, chunk: U64, size: U64):
+  done >= FRAME_SIZE || !validProgress(size, transferSize(done, chunk)) ||
+    (done +% size > done && done +% size <= FRAME_SIZE &&
+     FRAME_SIZE -% (done +% size) < FRAME_SIZE -% done)
+  proof by bv
+
+law settlement_exclusive(active: Bool, retiring: Bool, kind: U64):
+  (settlement(active, retiring, kind) == DELIVER_DOWN) ==
+    (kind == DIED && active && !retiring)
+  proof by bv
+
+law cancellation_never_delivers(kind: U64):
+  (settlement(false, true, kind) == RELEASE_ONLY) == (kind == DIED || kind == CANCELLED)
+  proof by bv
+
+law orphan_reply_rejected(kind: U64):
+  settlement(false, false, kind) == INVALID && settlement(true, true, kind) == INVALID
+  proof by bv
+
+law byte_inverse(word: U64):
+  restBytes(word) <= NEVER / 256u64 && joinByte(restBytes(word), lowByte(word)) == word
+  proof by bv
+
+law byte_canonical(high: U64, low: U8):
+  high > NEVER / 256u64 ||
+    (lowByte(joinByte(high, low)) == low && restBytes(joinByte(high, low)) == high)
+  proof by bv
+
+law eight_bytes_exhaust_word(x: U64):
+  restBytes(restBytes(restBytes(restBytes(restBytes(restBytes(restBytes(restBytes(x)))))))) == 0u64
+  proof by bv
+
+// Induction over a FIFO history in one connected session. 'removed' is
+// sent() at the owner. For the virtual link this equals receiver.accepted.
+fun accounted(issued: U64, removed: U64, pending: U64): Bool =
+  removed <= issued && pending == issued -% removed
+
+law fifo_initial(): accounted(0u64, 0u64, 0u64) proof by decide
+
+law enqueue_conserves(issued: U64, removed: U64, pending: U64):
+  !accounted(issued, removed, pending) || issued == NEVER ||
+    (pending < NEVER && accounted(issued +% 1u64, removed, pending +% 1u64))
+  proof by bv
+
+law dequeue_conserves(issued: U64, removed: U64, pending: U64, seq: U64):
+  !accounted(issued, removed, pending) || pending == 0u64 || sequence(removed, seq) != OK ||
+    (seq <= issued && accounted(issued, seq, pending -% 1u64))
+  proof by bv
+
+// Conservation of monitor slots. Check all non-stuttering transitions
+// including watcher death and a race with an already queued terminal reply.
+fun pool(active: U64, retiring: U64, notices: U64, cap: U64): Bool =
+  cap <= 4096u64 && active <= cap && retiring <= cap && notices <= cap &&
+  active +% retiring +% notices <= cap
+
+law pool_initial(cap: U64): cap > 4096u64 || pool(0u64, 0u64, 0u64, cap) proof by bv
+
+law pool_admit(a: U64, r: U64, d: U64, cap: U64, serial: U64):
+  !pool(a, r, d, cap) || !watchSpace(a +% r +% d, cap, serial) ||
+    pool(a +% 1u64, r, d, cap)
+  proof by bv
+
+law pool_retire_or_notify(a: U64, r: U64, d: U64, cap: U64):
+  !pool(a, r, d, cap) || a == 0u64 ||
+    (pool(a -% 1u64, r +% 1u64, d, cap) && pool(a -% 1u64, r, d +% 1u64, cap) &&
+     pool(a -% 1u64, r, d, cap))
+  proof by bv
+
+law pool_release(a: U64, r: U64, d: U64, cap: U64):
+  !pool(a, r, d, cap) ||
+    ((r == 0u64 || pool(a, r -% 1u64, d, cap)) && (d == 0u64 || pool(a, r, d -% 1u64, cap)))
+  proof by bv
+
+// If a WATCH is at the front, its credit is still held. The peer has at
+// most one outstanding reply obligation per other held reference.
+law watch_head_fits(held: U64, otherReplies: U64, cap: U64):
+  held > cap || otherReplies >= held || replySpace(otherReplies, cap)
+  proof by bv
