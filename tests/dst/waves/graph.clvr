@@ -133,8 +133,8 @@ fun consistent(s: &Cluster, c: Cut): Bool {
       else if (i == 1u64 && happened(c,28u64) && !happened(c,29u64)) { 2u64 }
       else if (i == 1u64 && happened(c,30u64) && !happened(c,31u64)) { 3u64 }
       else { NO_RANK }
-    if (s.workers[i].reported != happened(c,reportOp+i) ||
-        s.workers[i].sealed != (!end && happened(c,sealOp+i)) || s.workers[i].active != active) { return false }
+    if (published(s,HEADS,i) != happened(c,reportOp+i) ||
+        published(s,SEALS,i) != (!end && happened(c,sealOp+i)) || s.workers[i].active != active) { return false }
     val pending = flag(!happened(c,3u64+i)) + (if (i == 1u64 && admitted) {
       2u64 - flag(happened(c,28u64)) - flag(happened(c,30u64)) } else { 0u64 })
     if (s.workers[i].queue.registered - s.workers[i].queue.processed != pending) { return false }

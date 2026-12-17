@@ -1,0 +1,55 @@
+package dst
+
+// Independent four-worker specification. A pair has two workers in states
+// 0 (silent), 1 (published), 2 (delivered). State 9 forwards the complete
+// pair. The two decimal digits are independent. There are no implicit sends.
+fun pairState(key: U64, side: U64): U64 =
+  if (side == 0u64) { key % 10u64 } else { key / 10u64 }
+
+fun leafState(key: U64, id: U64): U64 {
+  val pair = pairState(key,id / 2u64)
+  if (pair == 9u64) { return 2u64 }
+  if (id % 2u64 == 0u64) { pair % 3u64 } else { pair / 3u64 }
+}
+
+// 0..3 publish, 4..7 deliver a worker summary, 8..9 deliver a manager.
+fun treeEnabled(key: U64, op: U64): Bool {
+  if (op < 8u64) { return leafState(key,op % 4u64) == op / 4u64 }
+  op < 10u64 && pairState(key,op - 8u64) == 8u64
+}
+
+fun treeStep(key: U64, op: U64): U64 {
+  val id = if (op < 8u64) { op % 4u64 } else { (op - 8u64) * 2u64 }
+  key + (if (id < 2u64) { 1u64 } else { 10u64 }) *
+        (if (id % 2u64 == 0u64) { 1u64 } else { 3u64 })
+}
+
+// Every edge increases the key. Reachability from zero and the unique
+// terminal together exclude an unreachable cut, a cycle or an early stall.
+fun completeTreeGraph(): Bool {
+  var seen = Buf<Bool>()
+  for (i in 0u64 until 100u64) { seen.push(i == 0u64) }
+  var edges = 0u64
+  for (key in 0u64 until 100u64) {
+    if (!seen[key]) { return false }
+    val before = edges
+    for (op in 0u64 until 10u64) {
+      if (treeEnabled(key,op)) {
+        val dst = treeStep(key,op)
+        if (dst <= key || dst >= 100u64) { return false }
+        seen[dst] = true
+        edges = edges + 1u64
+      }
+    }
+    if ((edges == before) != (key == 99u64)) { return false }
+  }
+  edges == 260u64
+}
+
+law all_manager_cuts(): completeTreeGraph() proof by decide
+
+test "a complete subtree held in transit still blocks the root" {
+  check(completeTreeGraph())
+  check(treeEnabled(89u64,9u64) && !treeEnabled(89u64,8u64))
+  check(treeStep(89u64,9u64) == 99u64)
+}

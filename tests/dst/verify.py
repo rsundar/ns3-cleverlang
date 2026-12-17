@@ -35,16 +35,21 @@ def prove(tmp):
         run(CLEVER, "prove", source, "--verify", manifest)
 
 
-def check_waves(tmp):
-    laws = "tests/dst/waves/laws.clvr"
-    manifest = tmp / "waves.json"
-    run(CLEVER, "test", laws)
-    run(CLEVER, "prove", laws, "-o", manifest)
-    run(CLEVER, "prove", laws, "--verify", manifest)
+def wave_proofs(tmp, source, count):
+    manifest = tmp / (Path(source).parent.name + "-" + Path(source).stem + "-proof.json")
+    run(CLEVER, "test", source)
+    run(CLEVER, "prove", source, "-o", manifest)
+    run(CLEVER, "prove", source, "--verify", manifest)
     entries = json.loads(manifest.read_text())["laws"]
     verified = {e["name"] for e in entries if e["status"] == "proven (clever kernel)"}
-    if len(entries) != 13 or len(verified) != 13:
-        raise RuntimeError("Incomplete wave proof manifest")
+    if len(entries) != count or len(verified) != count:
+        raise RuntimeError(f"Incomplete proof manifest for {source}")
+
+
+def check_waves(tmp):
+    wave_proofs(tmp, "acceptance/dst/hierarchy.clvr", 1)
+    wave_proofs(tmp, "tests/dst/waves/hierarchy.clvr", 12)
+    wave_proofs(tmp, "tests/dst/waves/laws.clvr", 13)
     # All placements of two sources and one destination for the small cases.
     # Random workloads use a fixed cyclic mapping at each worker count.
     placements = sum(n ** 3 for n in (1, 2, 4, 8))
@@ -59,7 +64,13 @@ def check_waves(tmp):
         output = run(program, stdout=subprocess.PIPE, text=True, timeout=180).stdout
         values = [int(value) for value in output.split()]
         totals = values[:4]
-        values = values[4:]
+        # 3^4 head assignments, one seal graph and one settlement graph.
+        # Each replays 260 edges and the terminal decision.
+        if values[4:5] != [83 * 261]:
+            raise RuntimeError(f"{program.name}: tree replay failed at {values[4:5]}")
+        if values[5:6] != [sum(1 << n for n in range(1, 9))]:
+            raise RuntimeError(f"{program.name}: worker subset failed at {values[5:6]}")
+        values = values[6:]
         if totals != expected:
             raise RuntimeError(f"{program.name}: expected {expected}, got {totals}. "
                                "A short total is the first failing case in that profile.")
@@ -77,7 +88,7 @@ def check_waves(tmp):
         if values:
             raise RuntimeError("Unexpected additional graph output")
         print(f"{program.name}: {sum(totals[:3])} direct and {totals[3]} actor runs, "
-              f"673 states, 1842 edges, two drained terminals, {len(witnesses)} shortest witnesses")
+              f"21663 tree replays, 510 subsets, 673 states, 1842 edges, two drained terminals, {len(witnesses)} shortest witnesses")
 
 
 def build(tmp):

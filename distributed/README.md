@@ -11,6 +11,7 @@ Three of the five [planned stages](../docs/deterministic-simulation-testing.md#d
 ## Phase 3 complete within the virtual cluster bounds
 
 - [x] Fixed context ownership and closed root input. Each worker has a separate production [event queue](../runtime/driver.clvr).
+- [x] [Reduce queue heads, seals and receipt completion through binary trees](hierarchy.md). Check complete worker coverage for every supported width.
 - [x] Wait for one head report per worker, including idle workers. Grant the minimum pending tick. Reject stale round submissions and duplicate reports.
 - [x] Freeze the wave. Run due callbacks on their owners. Stage local and remote children in parent registration order, then emission order. Give zero-delay children a later wave at the same tick.
 - [x] Require every owner to seal, including idle owners. Apply staged work before reopening reports. Finish only when every head is empty and all registered work has completed.
@@ -33,13 +34,13 @@ Cross-owner event cancellation, worker migration, arbitrary native handlers, pos
 
 ```mermaid
 flowchart LR
-    A[Closed roots] --> B[Collect all queue heads]
+    A[Closed roots] --> B[Reduce queue heads]
     B --> C{Any event?}
     C -->|yes| D[Grant minimum tick]
     D --> E[Run due callbacks and buffer children]
-    E --> F[Freeze worker outboxes]
+    E --> F[Reduce worker seals]
     F --> M[Deliver records and manifests independently]
-    M --> R[Collect receipts for complete batches]
+    M --> R[Reduce settled sources]
     R --> G[Admit children in registration order]
     G --> B
     C -->|no and ledger complete| H[Drained]
@@ -67,6 +68,8 @@ Run `python3 -B tests/dst/verify.py --waves` from the repository root. The [Clev
 | 1,026 generated inputs | One cyclic placement per worker count, forward and reverse | 8,208 |
 | **Direct delivery total** | **1,756 workloads** | **862,308** |
 | Actor delivery | Each input at each worker count with one placement and visitation order | 7,024 |
+
+The [hierarchical synchronization checks](hierarchy.md#evidence-and-bounds) add 13 kernel laws, 21,663 tree replays and 510 worker subsets per build.
 
 [Six focused tests and thirteen kernel laws](../tests/dst/waves/laws.clvr) cover barriers, rank decisions, sequence arithmetic, identity checks, wire boundaries and checker sensitivity. The kernel proves the scalar laws. The native and ASan/UBSan builds exercise the mutable protocol, placement matrix and graph.
 

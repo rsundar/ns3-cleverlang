@@ -1,5 +1,7 @@
 # Phase 1 • Deterministic event simulation tests
 
+For the four-worker [hierarchy model](hierarchy.clvr) and its runtime replay, see the [synchronization guide](../../distributed/hierarchy.md). Run `python3 -B tests/dst/verify.py --waves` for those checks.
+
 For virtual clocks, nonblocking worker steps and Python replay, see the [Phase 2 guide](../../tests/dst/step/README.md).
 
 Run these commands from the repository root with CleverLang 0.2.3, Python 3 and Clang.

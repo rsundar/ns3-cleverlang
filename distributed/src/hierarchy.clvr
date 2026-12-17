@@ -1,0 +1,105 @@
+package waves
+import eventruntime.*
+
+// Three independent reductions. A worker with no routes can settle as
+// soon as it seals. An emitting worker must wait for its last receipt.
+const HEADS: U64 = 0u64
+const SEALS: U64 = 1u64
+const SETTLED: U64 = 2u64
+data Branch(val round: U64, val mask: U64, val minimum: U64)
+data Summary(val runId: U64, val epoch: U64, val round: U64, val tick: U64,
+             val gate: U64, val node: U64, val minimum: U64)
+
+fun childBit(node: U64): U64 = 1u64 + (node & 1u64)
+fun readyMask(mask: U64): Bool = mask == 3u64
+fun canMerge(mask: U64, node: U64): Bool = mask < 3u64 && (mask & childBit(node)) == 0u64
+fun sameGate(g: U64, t: U64, other: U64, at: U64): Bool = g == other && t == at
+fun lastReceipt(owed: U64): Bool = owed == 1u64
+
+// Implicit full binary tree for any positive width N. Managers are 1..N-1,
+// leaves N..2N-1. The root is a leaf for N=1. No fictitious idle workers.
+fun branches(count: U64): Buf<Branch> {
+  var rows = Buf<Branch>()
+  for (i in 0u64 until count * 6u64) { rows.push(Branch(0u64,0u64,EMPTY)) }
+  rows
+}
+
+private fun indexOf(s: &Cluster, gate: U64, node: U64): U64 =
+  gate * 2u64 * s.workers.len + node
+
+fun branchAt(s: &Cluster, gate: U64, node: U64): Branch {
+  if (gate <= SETTLED && node > 0u64 && node < s.workers.len * 2u64) {
+    val b = s.tree[indexOf(s,gate,node)]
+    if (b.round == s.round) { return b }
+  }
+  Branch(s.round,0u64,EMPTY)
+}
+
+fun published(s: &Cluster, gate: U64, id: U64): Bool =
+  id < s.workers.len && readyMask(branchAt(s,gate,s.workers.len + id).mask)
+
+private fun openGate(phase: U64, gate: U64): Bool =
+  (gate == HEADS && phase == REPORTING) || (gate == SEALS && phase == RUNNING) ||
+  (gate == SETTLED && (phase == RUNNING || phase == EXCHANGING))
+
+// Parent identity follows from the node. A complete child is immutable for
+// this round and acts as the retained sender record during delayed delivery.
+fun pendingSummary(s: &Cluster, gate: U64, node: U64): Summary {
+  if (node > 1u64 && openGate(s.phase,gate)) {
+    val child = branchAt(s,gate,node)
+    if (readyMask(child.mask) && canMerge(branchAt(s,gate,node >> 1u64).mask,node)) {
+      return Summary(s.runId,s.epoch,s.round,s.tick,gate,node,child.minimum)
+    }
+  }
+  Summary(0u64,0u64,0u64,0u64,0u64,0u64,EMPTY)
+}
+
+// The host supplies the target barrier independently of the message.
+fun deliverSummary(s: &mut Cluster, gate: U64, m: Summary): Bool {
+  if (m.node <= 1u64 || !sameSession(s.runId,s.epoch,s.round,m.runId,m.epoch,m.round) ||
+      !sameGate(gate,s.tick,m.gate,m.tick) || pendingSummary(s,gate,m.node) != m) { return false }
+  val parent = m.node >> 1u64
+  val b = branchAt(s,gate,parent)
+  val at = indexOf(s,gate,parent)
+  s.tree[at] = Branch(s.round,b.mask | childBit(m.node),leastTick(b.minimum,m.minimum))
+  true
+}
+
+// Normally a publication immediately forwards each newly complete ancestor.
+// A deterministic host can instead deliver one edge at a time.
+private fun publish(s: &mut Cluster, gate: U64, id: U64, value: U64) {
+  var node = s.workers.len + id
+  val slot = indexOf(s,gate,node)
+  s.tree[slot] = Branch(s.round,3u64,value)
+  if (s.deferred) { return }
+  while (node > 1u64) decreases (node) {
+    val m = pendingSummary(s,gate,node)
+    if (m.node == 0u64) { break }
+    if (!deliverSummary(s,gate,m)) { s.phase = ABORTED; return }
+    node = node >> 1u64
+  }
+}
+
+fun report(s: &mut Cluster, id: U64, round: U64): Bool {
+  if (s.phase != REPORTING || round != s.round || id >= s.workers.len ||
+      published(s,HEADS,id)) { return false }
+  val head = peekWorker(s.workers[id].queue).tick
+  publish(s,HEADS,id,head)
+  s.phase == REPORTING
+}
+
+fun sealWave(s: &mut Cluster, id: U64, round: U64): Bool {
+  if (s.phase != RUNNING || round != s.round || id >= s.workers.len ||
+      published(s,SEALS,id) || s.workers[id].active != NO_RANK ||
+      peekWorker(s.workers[id].queue).tick <= s.tick) { return false }
+  publish(s,SEALS,id,EMPTY)
+  if (s.workers[id].owed == 0u64) { publish(s,SETTLED,id,EMPTY) }
+  s.phase == RUNNING
+}
+
+fun publishSettlement(s: &mut Cluster, id: U64): Bool {
+  if (s.phase != EXCHANGING || !published(s,SEALS,id) || s.workers[id].owed != 0u64 ||
+      published(s,SETTLED,id)) { return false }
+  publish(s,SETTLED,id,EMPTY)
+  s.phase == EXCHANGING
+}

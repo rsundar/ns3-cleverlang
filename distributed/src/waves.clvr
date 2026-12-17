@@ -15,12 +15,12 @@ const MAX_REGISTRATIONS: U64 = 65536u64
 
 data Event(val tick: U64, val context: U32, val label: U32, val payload: U64)
 data Child(val parent: U64, val ordinal: U64, val event: Event)
-data Participant(val queue: Worker, val reported: Bool, val sealed: Bool,
+data Participant(val queue: Worker, val owed: U64,
                  val active: U64, val emitted: U64)
 data Cluster(val placement: Buf<U64>, val workers: Buf<Participant>, val budget: U64,
              val ledger: Buf<Event>, val staged: Buf<Child>, val round: U64,
              val runId: U64, val epoch: U64, val links: Buf<Route>, val emissions: U64,
-             val phase: U64, val minimum: U64, val tick: U64, val completed: U64)
+             val tree: Buf<Branch>, val deferred: Bool, val phase: U64, val tick: U64, val completed: U64)
 
 fun cluster(placement: Buf<U64>, count: U64, budget: U64): Cluster {
   clusterSession(placement,count,budget,1u64,1u64)
@@ -34,11 +34,12 @@ fun clusterSession(placement: Buf<U64>, count: U64, budget: U64, runId: U64, epo
   }
   if (valid) {
     for (i in 0u64 until count) {
-      participants.push(Participant(worker(4u32),false,false,NO_RANK,0u64))
+      participants.push(Participant(worker(4u32),0u64,NO_RANK,0u64))
     }
   }
+  val tree = branches(participants.len)
   Cluster(placement,participants,budget,Buf<Event>(),Buf<Child>(),0u64,runId,epoch,Buf<Route>(),0u64,
-          if (valid) { ROOTS } else { ABORTED },EMPTY,0u64,0u64)
+          tree,false,if (valid) { ROOTS } else { ABORTED },0u64,0u64)
 }
 
 fun eligible(eventTick: U64, grant: U64): Bool = eventTick == grant && grant <= MAX_TICK
@@ -71,34 +72,23 @@ fun closeRoots(s: &mut Cluster): Bool {
   true
 }
 
-// A report samples the real queue once, including EMPTY for idle participants.
-// No admission is permitted between the first report and the grant.
-fun report(s: &mut Cluster, id: U64, round: U64): Bool {
-  if (s.phase != REPORTING || round != s.round || id >= s.workers.len ||
-      s.workers[id].reported) { return false }
-  s.minimum = leastTick(s.minimum,peekWorker(s.workers[id].queue).tick)
-  s.workers[id].reported = true
-  true
-}
-
 fun grantWave(s: &mut Cluster): Bool {
   if (s.phase != REPORTING || s.staged.len != 0u64) { return false }
-  for (i in 0u64 until s.workers.len) {
-    if (!s.workers[i].reported) { return false }
-  }
-  if (s.minimum == EMPTY) {
+  val root = branchAt(s,HEADS,1u64)
+  if (!readyMask(root.mask)) { return false }
+  if (root.minimum == EMPTY) {
     if (s.completed != s.ledger.len) { return abortRun(s) }
     s.phase = DRAINED
   } else {
-    if (s.minimum < s.tick) { return abortRun(s) }
-    s.tick = s.minimum
+    if (root.minimum < s.tick) { return abortRun(s) }
+    s.tick = root.minimum
     s.phase = RUNNING
   }
   true
 }
 
 private fun available(s: &Cluster, id: U64, round: U64): Bool =
-  s.phase == RUNNING && s.round == round && id < s.workers.len && !s.workers[id].sealed
+  s.phase == RUNNING && s.round == round && id < s.workers.len && !published(s,SEALS,id)
 
 // Return the rank to the owning handler. A worker may have one active callback.
 fun dispatchEvent(s: &mut Cluster, id: U64, round: U64): U64 {
@@ -135,20 +125,11 @@ fun finishEvent(s: &mut Cluster, id: U64, round: U64, rank: U64): Bool {
   true
 }
 
-fun sealWave(s: &mut Cluster, id: U64, round: U64): Bool {
-  if (!available(s,id,round) || s.workers[id].active != NO_RANK ||
-      peekWorker(s.workers[id].queue).tick <= s.tick) { return false }
-  s.workers[id].sealed = true
-  true
-}
-
 // Every nonempty directed batch owes one receipt. No local queue can see
 // a child before the last acknowledgement, even at the same model tick.
 fun commitWave(s: &mut Cluster): Bool {
   if (s.phase != EXCHANGING) { return false }
-  for (i in 0u64 until s.links.len) {
-    if (!s.links[i].acknowledged) { return false }
-  }
+  if (!readyMask(branchAt(s,SETTLED,1u64).mask)) { return false }
   if (s.staged.len != s.emissions) { return abortRun(s) }
   for (i in 0u64 until s.staged.len) {
     val e = s.staged[i].event
@@ -157,12 +138,7 @@ fun commitWave(s: &mut Cluster): Bool {
   s.links.truncate(0u64)
   s.emissions = 0u64
   s.staged.truncate(0u64)
-  for (i in 0u64 until s.workers.len) {
-    s.workers[i].reported = false
-    s.workers[i].sealed = false
-  }
   s.round = s.round + 1u64
-  s.minimum = EMPTY
   s.phase = REPORTING
   true
 }

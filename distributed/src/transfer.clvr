@@ -19,6 +19,7 @@ fun enqueueChild(s: &mut Cluster, src: U64, dst: U64, child: Child) {
     if (s.links[i].src == src && s.links[i].dst == dst) { lane = i; break }
   }
   if (lane == s.links.len) {
+    s.workers[src].owed = s.workers[src].owed + 1u64
     s.links.push(Route(src,dst,Buf<Child>(),0u64,0u64,noEnvelope(),noEnvelope(),0u64,false))
   }
   s.links[lane].outbox.push(child)
@@ -29,9 +30,7 @@ fun enqueueChild(s: &mut Cluster, src: U64, dst: U64, child: Child) {
 // coordinator now knows which acknowledgements to wait for, never a timeout.
 fun beginTransfers(s: &mut Cluster): Bool {
   if (s.phase != RUNNING) { return false }
-  for (i in 0u64 until s.workers.len) {
-    if (!s.workers[i].sealed) { return false }
-  }
+  if (!readyMask(branchAt(s,SEALS,1u64).mask)) { return false }
   s.phase = EXCHANGING
   true
 }
@@ -112,6 +111,15 @@ private fun stage(s: &mut Cluster, child: Child) {
   s.staged[pos] = child
 }
 
+private fun settleRoute(s: &mut Cluster, lane: U64): Bool {
+  val id = s.links[lane].src
+  val owed = s.workers[id].owed
+  if (owed == 0u64 || s.links[lane].acknowledged) { return false }
+  s.links[lane].acknowledged = true
+  s.workers[id].owed = owed - 1u64
+  !lastReceipt(owed) || publishSettlement(s,id)
+}
+
 fun receiveTransfer(s: &mut Cluster, lane: U64, m: Envelope): U64 {
   if (s.phase != EXCHANGING || lane >= s.links.len || m.kind < RECORD || m.kind > RECEIPT ||
       !sameSession(s.runId,s.epoch,s.round,m.runId,m.epoch,m.round)) { return REJECTED }
@@ -123,7 +131,7 @@ fun receiveTransfer(s: &mut Cluster, lane: U64, m: Envelope): U64 {
     s.links[lane].dataSlot = noEnvelope()
   } else {
     if (m.kind == MANIFEST) { s.links[lane].expected = m.sequence }
-    else { s.links[lane].acknowledged = true }
+    else if (!settleRoute(s,lane)) { s.phase = ABORTED; return REJECTED }
     s.links[lane].control = noEnvelope()
   }
   ACCEPTED

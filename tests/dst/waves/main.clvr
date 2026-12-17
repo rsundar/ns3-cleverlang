@@ -6,6 +6,8 @@ fun main(io: &mut Io) {
     io.out.printU64(campaign(profile))
   }
   io.out.printU64(actorCampaign())
+  io.out.printU64(checkTrees())
+  io.out.printU64(checkWidths())
   for (fault in 0u64 until 6u64) {
     val result = exploreTransfers(fault)
     io.out.printU64(result.states)

@@ -1,0 +1,178 @@
+package wavetest
+import waves.*
+import eventruntime.*
+import dst.*
+import ns3events.*
+
+// For head reports all 3^4 combinations of current, future and idle.
+// Other barriers carry completion only. A receipt publishes its source.
+fun treeInput(seed: U64, id: U64): U64 {
+  var n = seed
+  for (i in 0u64 until id) { n = n / 3u64 }
+  if (n % 3u64 == 0u64) { 0u64 } else if (n % 3u64 == 1u64) { 17u64 } else { EMPTY }
+}
+
+private fun setup(s: &mut Cluster, gate: U64, seed: U64): Bool {
+  for (i in 0u64 until 4u64) {
+    val t = treeInput(seed,i)
+    if (t != EMPTY && !rootEvent(s,Event(t,i.truncU32(),1u32,i))) { return false }
+  }
+  if (!closeRoots(s)) { return false }
+  if (gate == HEADS) { return true }
+  for (i in 0u64 until 4u64) { if (!report(s,i,0u64)) { return false } }
+  if (!grantWave(s) || s.phase != RUNNING) { return false }
+  for (i in 0u64 until 4u64) {
+    if (dispatchEvent(s,i,0u64) != i) { return false }
+    if (gate == SETTLED && !emitChild(s,i,0u64,i,Event(0u64,0u32,2u32,i))) { return false }
+    if (!finishEvent(s,i,0u64,i)) { return false }
+    if (gate == SETTLED && !sealWave(s,i,0u64)) { return false }
+  }
+  if (gate == SEALS) { return true }
+  if (!beginTransfers(s)) { return false }
+  for (i in 0u64 until 4u64) {
+    if (!sendTransfer(s,i,RECORD) || !deliverTransfer(s,i,RECORD) ||
+        !sendTransfer(s,i,MANIFEST) || !deliverTransfer(s,i,MANIFEST) ||
+        !sendTransfer(s,i,RECEIPT)) { return false }
+  }
+  true
+}
+
+private fun act(s: &mut Cluster, gate: U64, op: U64): Bool {
+  if (op < 4u64) {
+    if (gate == HEADS) { return report(s,op,0u64) }
+    if (gate == SEALS) { return sealWave(s,op,0u64) }
+    return deliverTransfer(s,op,RECEIPT)
+  }
+  val node = if (op < 8u64) { op } else { op - 6u64 }
+  val m = pendingSummary(s,gate,node)
+  deliverSummary(s,gate,m)
+}
+
+// Reconstruct a canonical prefix, then check the exact destination of
+// every enabled edge. Partial minima include only delivered children.
+private fun matches(s: &Cluster, gate: U64, key: U64, seed: U64): Bool {
+  var global = EMPTY
+  var received = 0u64
+  for (side in 0u64 until 2u64) {
+    var local = EMPTY
+    var mask = 0u64
+    for (i in 0u64 until 2u64) {
+      val id = side * 2u64 + i
+      val state = leafState(key,id)
+      val t = if (gate == HEADS) { treeInput(seed,id) } else { EMPTY }
+      if (published(s,gate,id) != (state > 0u64)) { return false }
+      if (state > 0u64 && branchAt(s,gate,id + 4u64).minimum != t) { return false }
+      if (gate == SETTLED && s.workers[id].owed != flag(state == 0u64)) { return false }
+      if (state == 2u64) {
+        mask = mask + i + 1u64
+        if (t < local) { local = t }
+      }
+    }
+    if (branchAt(s,gate,2u64 + side) != Branch(0u64,mask,local)) { return false }
+    if (pairState(key,side) == 9u64) {
+      received = received + side + 1u64
+      if (local < global) { global = local }
+    }
+  }
+  branchAt(s,gate,1u64) == Branch(0u64,received,global)
+}
+
+private fun replayTree(gate: U64, seed: U64, key: U64, op: U64): Bool {
+  var ids = Buf<U64>()
+  for (i in 0u64 until 4u64) { ids.push(i) }
+  var s = cluster(ids,4u64,8u64)
+  if (!setup(s,gate,seed)) { return false }
+  s.deferred = true
+  for (i in 0u64 until 4u64) {
+    val state = leafState(key,i)
+    if (state > 0u64 && !act(s,gate,i)) { return false }
+    if (state == 2u64 && !act(s,gate,i + 4u64)) { return false }
+  }
+  for (side in 0u64 until 2u64) {
+    if (pairState(key,side) == 9u64 && !act(s,gate,8u64 + side)) { return false }
+  }
+  if (!matches(s,gate,key,seed)) { return false }
+  // Probe all disabled operations at this cut, including duplicate sends.
+  for (i in 0u64 until 10u64) {
+    if (!treeEnabled(key,i) && act(s,gate,i)) { return false }
+  }
+  if (!matches(s,gate,key,seed)) { return false }
+  val done = key == 99u64
+  if (gate == HEADS) {
+    val expected = branchAt(s,HEADS,1u64).minimum
+    if (grantWave(s) != done) { return false }
+    if (done) {
+      if (expected == EMPTY) { return s.phase == DRAINED }
+      return s.phase == RUNNING && s.tick == expected
+    }
+  } else if (gate == SEALS) {
+    if (beginTransfers(s) != done) { return false }
+    if (done) { return s.phase == EXCHANGING }
+  } else {
+    if (commitWave(s) != done) { return false }
+    if (done) {
+      if (s.phase != REPORTING || s.round != 1u64 || s.ledger.len != 8u64) { return false }
+      for (i in 0u64 until 4u64) { if (s.ledger[4u64+i].payload != i) { return false } }
+      return true
+    }
+  }
+  act(s,gate,op) && matches(s,gate,treeStep(key,op),seed)
+}
+
+fun checkTrees(): U64 {
+  var total = 0u64
+  for (gate in 0u64 until 3u64) {
+    val limit = if (gate == HEADS) { 81u64 } else { 1u64 }
+    for (seed in 0u64 until limit) {
+      for (key in 0u64 until 100u64) {
+        for (op in 0u64 until 10u64) {
+          if (treeEnabled(key,op) || (key == 99u64 && op == 0u64)) {
+            if (!replayTree(gate,seed,key,op)) { return total }
+            total = total + 1u64
+          }
+        }
+      }
+    }
+  }
+  total
+}
+
+// Exercise non-power-of-two widths too. Every active subset, all the way
+// through retirement and the next empty cut. MAX_TICK is a legal deadline.
+fun checkWidths(): U64 {
+  var total = 0u64
+  for (n in 1u64 until MAX_WORKERS + 1u64) {
+    for (subset in 0u64 until (1u64 << n)) {
+      var ids = Buf<U64>()
+      for (i in 0u64 until n) { ids.push(i) }
+      var s = cluster(ids,n,n)
+      for (i in 0u64 until n) {
+        if ((subset & (1u64 << i)) != 0u64 &&
+            !rootEvent(s,Event(MAX_TICK,i.truncU32(),1u32,i))) { return total }
+      }
+      if (!closeRoots(s)) { return total }
+      for (i in 0u64 until n) {
+        if (grantWave(s) || !report(s,n - 1u64 - i,0u64)) { return total }
+      }
+      if (!grantWave(s)) { return total }
+      if (subset != 0u64) {
+        if (s.phase != RUNNING || s.tick != MAX_TICK) { return total }
+        for (i in 0u64 until n) {
+          if ((subset & (1u64 << i)) != 0u64) {
+            val rank = dispatchEvent(s,i,0u64)
+            if (rank == NO_RANK || !finishEvent(s,i,0u64,rank)) { return total }
+          }
+          if (beginTransfers(s) || !sealWave(s,i,0u64)) { return total }
+        }
+        if (!exchangeWave(s,false)) { return total }
+        for (i in 0u64 until n) {
+          if (grantWave(s) || !report(s,i,1u64)) { return total }
+        }
+        if (!grantWave(s)) { return total }
+      }
+      if (s.phase != DRAINED || s.ledger.len != s.completed) { return total }
+      total = total + 1u64
+    }
+  }
+  total
+}

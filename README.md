@@ -6,7 +6,7 @@ The independent [distributed actor runtime](actors/README.md) implements a subse
 
 [Runtime architecture and BEAM checklist](architecture.md) · [Standalone integration](actors/integration.md) · [BEAM source review](actors/beam-review.md) · [Actor verification matrix](actors/verification.md) · [Agent handoff](architecture.md#handoff)
 
-[Distributed event checklist](distributed/README.md) · Run `python3 -B tests/dst/verify.py --waves` for the single-process virtual scheduler, actor transfers, placement tests and exhaustive two-worker graph.
+[Distributed event checklist](distributed/README.md) · Run `python3 -B tests/dst/verify.py --waves` for the single-process virtual scheduler, actor transfers, placement tests, [hierarchical synchronization](distributed/hierarchy.md) and the exhaustive two-worker transfer graph.
 
 ## Event scheduler benchmarks
 

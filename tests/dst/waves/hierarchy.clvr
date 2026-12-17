@@ -1,0 +1,128 @@
+package wavetest
+import dst.*
+import waves.*
+import eventruntime.*
+import ns3events.*
+
+// Local proof obligations for each reduction, independent of tree depth.
+law distinct_siblings(n: U64):
+  childBit(n) != childBit(n ^ 1u64) && (n >> 1u64) == ((n ^ 1u64) >> 1u64)
+  proof by bv
+
+law upward_progress(n: U64):
+  n <= 1u64 || ((n >> 1u64) >= 1u64 && (n >> 1u64) < n)
+  proof by bv
+
+law reject_repeated_child(mask: U64, n: U64):
+  !canMerge(mask | childBit(n),n)
+  proof by bv
+
+law exactly_two_children(mask: U64, n: U64):
+  !canMerge(mask,n) || (readyMask(mask | childBit(n)) == (mask == childBit(n ^ 1u64)))
+  proof by bv
+
+law merge_order(a: U64, b: U64, c: U64):
+  leastTick(leastTick(a,b),c) == leastTick(a,leastTick(b,c)) &&
+  leastTick(a,b) == leastTick(b,a)
+  proof by bv
+
+law idle_identity(t: U64): leastTick(t,EMPTY) == t proof by bv
+
+law same_tick_priority(t: U64, later: U64):
+  later < t || leastTick(t,later) == t
+  proof by bv
+
+law monotone_subtree(t: U64, a: U64, b: U64):
+  a < t || b < t || leastTick(a,b) >= t
+  proof by bv
+
+law global_quiescence(a: U64, b: U64, c: U64, d: U64):
+  (leastTick(leastTick(a,b),leastTick(c,d)) == EMPTY) ==
+  (a == EMPTY && b == EMPTY && c == EMPTY && d == EMPTY)
+  proof by bv
+
+law no_cross_barrier(phase: U64, other: U64, tick: U64, at: U64):
+  !sameGate(phase,tick,other,at) || (phase == other && tick == at)
+  proof by bv
+
+law only_last_receipt(owed: U64):
+  owed == 0u64 || (lastReceipt(owed) == (owed -% 1u64 == 0u64))
+  proof by bv
+
+test "wrong gate, stale incarnation, duplicate and forged minimum are inert" {
+  var ids = Buf<U64>()
+  ids.push(0u64)
+  var s = clusterSession(ids,2u64,2u64,7u64,3u64)
+  s.deferred = true
+  check(rootEvent(s,Event(0u64,0u32,1u32,0u64)) && closeRoots(s))
+  check(report(s,0u64,0u64) && report(s,1u64,0u64))
+  val m = pendingSummary(s,HEADS,2u64)
+  check(!deliverSummary(s,SEALS,m))
+  check(!deliverSummary(s,HEADS,Summary(8u64,3u64,0u64,0u64,HEADS,2u64,0u64)))
+  check(!deliverSummary(s,HEADS,Summary(7u64,4u64,0u64,0u64,HEADS,2u64,0u64)))
+  check(!deliverSummary(s,HEADS,Summary(7u64,3u64,0u64,1u64,HEADS,2u64,0u64)))
+  check(!deliverSummary(s,HEADS,Summary(7u64,3u64,0u64,0u64,HEADS,2u64,EMPTY)))
+  check(!deliverSummary(s,HEADS,Summary(7u64,3u64,0u64,0u64,HEADS,EMPTY,0u64)))
+  check(branchAt(s,HEADS,1u64).mask == 0u64 && deliverSummary(s,HEADS,m))
+  check(!deliverSummary(s,HEADS,m) && !grantWave(s))
+  val other = pendingSummary(s,HEADS,3u64)
+  check(deliverSummary(s,HEADS,other) && grantWave(s))
+  s.deferred = false
+  check(dispatchEvent(s,0u64,0u64) == 0u64)
+  check(emitChild(s,0u64,0u64,0u64,Event(0u64,0u32,2u32,0u64)))
+  check(finishEvent(s,0u64,0u64,0u64) && sealWave(s,0u64,0u64) && sealWave(s,1u64,0u64))
+  check(exchangeWave(s,false))
+  s.deferred = true
+  check(report(s,0u64,1u64) && report(s,1u64,1u64))
+  check(!deliverSummary(s,HEADS,m) && !deliverSummary(s,HEADS,other) && !grantWave(s))
+}
+
+test "a multi-route source only settles on the last distinct receipt" {
+  var ids = Buf<U64>()
+  ids.push(0u64)
+  ids.push(2u64)
+  var s = cluster(ids,3u64,4u64)
+  check(rootEvent(s,Event(7u64,0u32,1u32,0u64)) && closeRoots(s))
+  for (i in 0u64 until 3u64) { check(report(s,i,0u64)) }
+  check(grantWave(s) && dispatchEvent(s,0u64,0u64) == 0u64)
+  check(emitChild(s,0u64,0u64,0u64,Event(9u64,0u32,2u32,0u64)))
+  check(emitChild(s,0u64,0u64,0u64,Event(7u64,1u32,3u32,0u64)))
+  check(finishEvent(s,0u64,0u64,0u64))
+  for (i in 0u64 until 3u64) { check(sealWave(s,i,0u64)) }
+  check(s.workers[0u64].owed == 2u64 && beginTransfers(s))
+  for (i in 0u64 until 2u64) {
+    check(sendTransfer(s,i,MANIFEST) && deliverTransfer(s,i,MANIFEST))
+    check(sendTransfer(s,i,RECORD) && deliverTransfer(s,i,RECORD))
+    check(sendTransfer(s,i,RECEIPT))
+  }
+  val first = peekTransfer(s,0u64,RECEIPT)
+  check(deliverTransfer(s,0u64,RECEIPT) && receiveTransfer(s,0u64,first) == DUPLICATE)
+  check(s.workers[0u64].owed == 1u64 && !published(s,SETTLED,0u64) && !commitWave(s))
+  check(deliverTransfer(s,1u64,RECEIPT) && commitWave(s))
+  for (i in 0u64 until 3u64) { check(report(s,i,1u64)) }
+  check(grantWave(s) && s.tick == 7u64 && dispatchEvent(s,2u64,1u64) == 2u64)
+}
+
+// Fold one identity bit per real worker up the same implicit heap layout.
+// No subtree can contribute twice, and the root covers exactly the roster.
+fun coversRoster(): Bool {
+  for (n in 1u64 until MAX_WORKERS + 1u64) {
+    var members = Buf<U64>()
+    for (i in 0u64 until n) { members.push(0u64) }
+    for (i in 0u64 until n) { members.push(1u64 << i) }
+    for (k in 1u64 until n) {
+      val node = n - k
+      val a = node * 2u64
+      val b = a + 1u64
+      if (a >> 1u64 != node || b >> 1u64 != node || childBit(a) == childBit(b) ||
+          members[a] == 0u64 || members[b] == 0u64 || (members[a] & members[b]) != 0u64) {
+        return false
+      }
+      members[node] = members[a] | members[b]
+    }
+    if (members[1u64] != (1u64 << n) - 1u64) { return false }
+  }
+  true
+}
+
+law exact_worker_coverage(): coversRoster() proof by decide
