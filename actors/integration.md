@@ -75,13 +75,13 @@ flowchart LR
 
 The locked take combines the empty check and registration. A producer copies a record or seals the gate before signalling. A wake survives the gap between registration and suspension. The owner consumes it before taking again. Close allows queued records to drain. Keep a BLOCKED record for retry. Only park when no local work remains and the host has arranged a wake for any pending deadline or I/O.
 
-[parking.py](conformance/parking.py) retains the original split-registration model and three counterexamples. The [production protocol checks](ingress/README.md#verification) cover atomic registration, delayed notifications, concurrent close, slot reuse and the same three failure windows. The lock and channel provide synchronization. A notifier must live long enough to finish sending.
+[parking.py](conformance/parking.py) retains the original split-registration model and three counterexamples. The [production protocol checks](ingress/README.md#verification) cover atomic registration, delayed notifications, concurrent close, slot reuse and the same three failure windows. The lock and channel provide synchronization. Use [one-shot requests](ingress/README.md#cancelling-a-producer) to withdraw before dispatch or detach after a worker starts. Only a protected worker may assume the obligation to signal.
 
 ## Gates before integration into a parallel language runtime
 
 | Proposed change | State and counterexample required before adoption |
 |---|---|
-| Cancellable ingress | Transfer or recover an outstanding notification when the claiming task terminates after unlocking and before sending. |
+| Worker failure | If a future host can kill protected workers, recover a committed wake after worker loss without a second notification. |
 | Preemption or migration | Ready, claimed, running, yielded and exiting states need one execution owner and a generation. Test a stale worker resuming after migration and an exit racing a requeue. |
 | Nontrivial payloads | Pick copy, move or immutable sharing before exposing the type. Account for payload bytes through partial transmission, refused admission, selective erase and disconnect. |
 | PID reuse and recovery | Include incarnation in each address and frame. Race delayed messages and terminal replies from an old session against a new actor in the same slot. |

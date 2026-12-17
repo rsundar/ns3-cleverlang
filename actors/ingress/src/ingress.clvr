@@ -8,6 +8,8 @@ const VACANT: U64 = 4u64
 const NOTIFY: U64 = 5u64
 const PARKED: U64 = 6u64
 
+const DEFER: U64 = 7u64
+
 const MAIL: U64 = 1u64
 const TICK: U64 = 2u64
 const MAX_SLOTS: U64 = 65536u64
@@ -32,13 +34,18 @@ fun observe(closed: Bool, used: U64, wait: Bool): U64 =
 fun sealing(closed: Bool, waiting: Bool): U64 =
   if (closed) { SEALED } else if (waiting) { NOTIFY } else { POSTED }
 
+// A producer cannot assume a wake obligation. On the slow path the protected
+// task repeats the whole operation under lock, including admission checks.
+fun route(result: U64, protectedTask: Bool): U64 =
+  if (result == NOTIFY && !protectedTask) { DEFER } else { result }
+
 // A locked call is one linearization point. The five words of a record and
 // the count are protected together. No actor code or suspension inside.
 locked class Gate(var slots: Buf<U64>, var cap: U64, var head: U64,
                   var used: U64, var closed: Bool, var waiting: Bool) {
-  fun offer(p: &Post): U64 {
-    val result = admit(closed, used, cap, waiting)
-    if (result == FULL || result == SEALED) { return result }
+  fun offer(p: &Post, protectedTask: Bool): U64 {
+    val result = route(admit(closed, used, cap, waiting), protectedTask)
+    if (result == FULL || result == SEALED || result == DEFER) { return result }
     val at = offset(head, used, cap) * 5u64
     slots[at] = p.kind
     slots[at + 1u64] = p.src
@@ -63,8 +70,9 @@ locked class Gate(var slots: Buf<U64>, var cap: U64, var head: U64,
     result
   }
 
-  fun seal(): U64 {
-    val result = sealing(closed, waiting)
+  fun seal(protectedTask: Bool): U64 {
+    val result = route(sealing(closed, waiting), protectedTask)
+    if (result == DEFER) { return DEFER }
     closed = true
     waiting = false
     result
@@ -91,8 +99,25 @@ suspend fun complete(q: &Ingress, result: U64): U64 {
   result
 }
 
-suspend fun publish(q: &Ingress, p: Post): U64 = complete(q, q.gate.offer(p))
-suspend fun closeIngress(q: &Ingress): U64 = complete(q, q.gate.seal())
+fun attempt(q: &Ingress, p: &Post, closing: Bool, protectedTask: Bool): U64 =
+  if (closing) { q.gate.seal(protectedTask) } else { q.gate.offer(p,protectedTask) }
+
+// The only task allowed to clear a registration also runs the unconditional
+// send. No producer cancellation check, callback or fallible work in between.
+suspend fun commitAndNotify(q: &Ingress, p: &Post, closing: Bool): U64 =
+  complete(q,attempt(q,p,closing,true))
+
+suspend fun submit(q: &Ingress, p: Post, closing: Bool): U64 {
+  val r = attempt(q,p,closing,false)
+  if (r != DEFER) { return r }
+  scope {
+    val worker = spawn { commitAndNotify(q,p,closing) }
+    worker.await()
+  }
+}
+
+suspend fun publish(q: &Ingress, p: Post): U64 = submit(q,p,false)
+suspend fun closeIngress(q: &Ingress): U64 = submit(q,blank(),true)
 
 fun pollIngress(q: &Ingress, out: &mut Post): U64 = q.gate.take(out, false)
 

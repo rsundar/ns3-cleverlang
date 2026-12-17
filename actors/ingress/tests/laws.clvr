@@ -103,3 +103,63 @@ law fifo_shift(h: U64, i: U64, c: U64):
   !capacityValid(c) || h >= c || i >= c || i == 0u64 ||
    offset(offset(h,1u64,c),i -% 1u64,c) == offset(h,i,c)
   proof by bv
+
+// Receipt arbitration and wake ownership are separate. No cancellation
+// transition is allowed to revoke the worker once it has won the start.
+law only_protected_notifies(r: U64):
+  route(r,true) == r && route(r,false) != NOTIFY &&
+  (r == NOTIFY || route(r,false) == r)
+  proof by bv
+
+law defer_armed_offer(c: U64, n: U64, shut: Bool, p: U8):
+  !valid(c,n,shut,p) ||
+  ((route(admit(shut,n,c,p == ARMED),false) == DEFER) == (p == ARMED) &&
+   (p != ARMED || added(n,route(admit(shut,n,c,true),false)) == n))
+  proof by bv
+
+law defer_armed_close(c: U64, n: U64, shut: Bool, p: U8):
+  !valid(c,n,shut,p) ||
+  (route(sealing(shut,p == ARMED),false) == DEFER) == (p == ARMED)
+  proof by bv
+
+law cancellation_idempotent(s: U64):
+  cancelState(cancelState(s)) == cancelState(s)
+  proof by bv
+
+law one_worker(s: U64):
+  startState(s) != PENDING && startState(startState(s)) == startState(s) &&
+  (s == PENDING || startState(s) == s)
+  proof by bv
+
+law withdraw_before_start(r: U64):
+  cancelState(PENDING) == CANCELLED_REQUEST &&
+  startState(cancelState(PENDING)) == CANCELLED_REQUEST &&
+  finishState(cancelState(PENDING),r) == CANCELLED_REQUEST
+  proof by bv
+
+law late_withdrawal_keeps_worker(r: U64):
+  cancelState(startState(PENDING)) == DETACHED &&
+  finishState(DETACHED,r) == (if (terminalResult(r)) { r } else { DETACHED })
+  proof by bv
+
+law finish_commutes_with_late_cancel(r: U64):
+  !terminalResult(r) ||
+  (finishState(cancelState(RUNNING),r) == cancelState(finishState(RUNNING,r)) &&
+   finishState(RUNNING,r) == r)
+  proof by bv
+
+law immutable_result(s: U64, r: U64):
+  (!terminalResult(s) && s != CANCELLED_REQUEST) ||
+  (startState(s) == s && cancelState(s) == s && finishState(s,r) == s)
+  proof by bv
+
+law cannot_finish_owed(s: U64):
+  finishState(s,NOTIFY) == s && finishState(s,DEFER) == s
+  proof by bv
+
+law detached_still_owes(c: U64, n: U64, shut: Bool):
+  !valid(c,n,shut,ARMED) ||
+  (cancelState(RUNNING) == DETACHED &&
+   claim(ARMED,route(admit(shut,n,c,true),true)) == OWED &&
+   claim(ARMED,route(sealing(shut,true),true)) == OWED)
+  proof by bv

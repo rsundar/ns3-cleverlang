@@ -30,20 +30,45 @@ def verify_ingress(tmp, clever):
     entries = json.loads(manifest.read_text())["laws"]
     names = re.findall(r"^law (\w+)\(", (root / laws).read_text(), re.M)
     proved = {e["name"] for e in entries if e["status"] == "proven (clever kernel)"}
-    if set(names) != proved or not len(names) == len(entries) == len(proved) == 16:
+    if set(names) != proved or not len(names) == len(entries) == len(proved) == 27:
         raise RuntimeError("incomplete ingress proof manifest")
 
+    # The cancellation graph, reference transitions, negative controls and
+    # edge-by-edge native replay all run in CleverLang.
+    def explore(capacity, fault):
+        result = run(clever, "run", "ingress/tests/exhaust.clvr", "exhaustive", "--target", "c",
+                     str(capacity), str(fault), stdout=subprocess.PIPE,
+                     env=dict(os.environ, CLEVER_THREADS="1"))
+        return int(result.stdout)
+
+    for cap, states, edges, ends in ((1, 23943, 110619, 36), (2, 21603, 100215, 30)):
+        actual = explore(cap, 0)
+        if actual != states * 100_000_000_000 + edges * 10_000 + ends:
+            raise RuntimeError(f"cancellation graph or replay failure at capacity {cap}: {actual}")
+        print(f"Cancellation capacity {cap}: {states} states, {edges} native edge replays, "
+              f"{ends} drained terminals")
+    for defect, witness in enumerate((103, 103, 103, 106), 1):
+        if explore(1, defect) != witness:
+            raise RuntimeError(f"missing cancellation counterexample {defect}")
+
     probe = Path("ingress/tests/probe.clvr")
-    sim = (clever, "sim", probe, "--entry")
-    for args in (("race", 1, 8, 0), ("race", 2, 8, 1), ("forced", 17),
-                 ("relay", 16), ("owner", 9), ("windows", 0)):
-        run(*sim, args[0], "--seeds", "256", "--expect", "1", *map(str, args[1:]))
-    for defect in ("1", "2", "3"):
-        result = subprocess.run([*sim, "windows", "--seeds", "1", "--expect", "1", defect],
-                                cwd=root, capture_output=True, timeout=20)
+    cancellation = Path("ingress/tests/cancellation.clvr")
+    campaigns = [(probe, ("race", 1, 8, 0)), (probe, ("race", 2, 8, 1)),
+                 (probe, ("forced", 17)), (probe, ("relay", 16)),
+                 (probe, ("owner", 9)), (probe, ("windows", 0))]
+    campaigns.extend((cancellation, (name, closing))
+                     for name in ("abandon", "contest") for closing in (0, 1))
+    for source, args in campaigns:
+        run(clever, "sim", source, "--entry", args[0], "--seeds", "256", "--expect", "1",
+            *map(str, args[1:]))
+    defects = [(probe, "windows", arg) for arg in ("1", "2", "3")]
+    defects.extend((cancellation, "stranded", arg) for arg in ("0", "1"))
+    for source, name, arg in defects:
+        result = subprocess.run([clever, "sim", source, "--entry", name, "--seeds", "1",
+                                 "--expect", "1", arg], cwd=root, capture_output=True, timeout=20)
         if result.returncode != 1 or b"seed 0: trap: deadlock" not in result.stdout + result.stderr:
-            raise RuntimeError(f"missing deadlock witness {defect}: {result}")
-    print("Ingress: 1536 seeded runs and 3 expected deadlocks")
+            raise RuntimeError(f"missing deadlock witness {name} {arg}: {result}")
+    print(f"Ingress: {len(campaigns) * 256} seeded runs and {len(defects)} expected deadlocks")
 
     binary = root / "native"
     run(clever, "c", "ingress/tests/main.clvr", "--exe", "-o", binary)

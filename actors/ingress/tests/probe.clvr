@@ -85,7 +85,7 @@ export suspend fun forced(n: U64): U64 {
   var good = true
   scope {
     val sender = spawn {
-      val r = q.gate.offer(record(1u64, n))
+      val r = q.gate.offer(record(1u64, n),true)
       ready.send(r)
       resume.receive()
       complete(q, r)
@@ -175,9 +175,9 @@ export suspend fun windows(mode: U64): U64 {
     bell.send(1u64)
     bell.receive()
     if (pollIngress(q,p) != VACANT) { return 0u64 }
-    q.gate.offer(record(1u64,1u64))
+    q.gate.offer(record(1u64,1u64),true)
   } else {
-    val claimed = q.gate.offer(record(1u64,1u64))
+    val claimed = q.gate.offer(record(1u64,1u64),true)
     if (claimed != NOTIFY) { return 0u64 }
     if (mode != 3u64) { complete(q,claimed) } // pulse lost before sleep
   }
@@ -191,11 +191,11 @@ fun boundary(): Bool {
   val gate = newGate(MAX_SLOTS)
   var p = blank()
   for (i in 0u64 until MAX_SLOTS) {
-    if (gate.offer(record(1u64,i)) != POSTED) { return false }
+    if (gate.offer(record(1u64,i),true) != POSTED) { return false }
   }
-  if (gate.offer(blank()) != FULL || gate.take(p,false) != POSTED ||
-      !intact(p,1u64,0u64) || gate.offer(record(1u64,MAX_SLOTS)) != POSTED ||
-      gate.seal() != POSTED) { return false }
+  if (gate.offer(blank(),true) != FULL || gate.take(p,false) != POSTED ||
+      !intact(p,1u64,0u64) || gate.offer(record(1u64,MAX_SLOTS),true) != POSTED ||
+      gate.seal(true) != POSTED) { return false }
   for (i in 1u64 until MAX_SLOTS + 1u64) {
     if (gate.take(p,false) != POSTED || !intact(p,1u64,i)) { return false }
   }
@@ -203,6 +203,9 @@ fun boundary(): Bool {
 }
 
 suspend fun stress(): Bool {
+  for (i in 0u64 until 256u64) {
+    if (abandon(i % 2u64) != 1u64 || contest(i % 2u64) != 1u64) { return false }
+  }
   if (!boundary()) { return false }
   if (windows(0u64) != 1u64 || forced(17u64) != 1u64 || owner(9u64) != 1u64 ||
       relay(10000u64) != 1u64) { return false }

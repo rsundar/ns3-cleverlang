@@ -82,7 +82,7 @@ The [verification matrix](verification.md) maps all 69 production functions to k
 
 | Evidence | Scope |
 |---|---|
-| [Concurrent ingress](ingress/README.md) | 16 additional kernel laws, 11,688 states, 31,894 transitions, 19,950 native replays, memory checks, seeded schedules and multicore stress. |
+| [Concurrent ingress](ingress/README.md) | 27 additional kernel laws, 11,688 queue states and 45,546 cancellation states, native edge replays, memory checks, seeded schedules and multicore stress. |
 | Core kernel proofs | 69 laws covering guarded arithmetic, sequence and credit conservation, receive decisions, scan progress, one concrete ordered exit and a complete single-reference monitor model. All ten legal monitor states and 29 state-changing edges have native witnesses. |
 | [Finite graphs](conformance/graph.py) | Seven models with 4,394 states in total. Replay all 10,621 productive edges and 1,730 disabled or unchanged attempts. Check receive closure, withdrawal, drained terminals, control progress and bounded service for three continuously ready actors. |
 | [Native campaigns](conformance/check.py) | 12,660 schedules and 203,225 steps with exact logical snapshots, interpreter contention and AddressSanitizer. Try `cross-cancel`, `retire`, `cut-ack`, `head-block`, `turn-0` or `seed-42`. |

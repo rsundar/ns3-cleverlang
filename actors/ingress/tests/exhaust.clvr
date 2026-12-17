@@ -1,0 +1,253 @@
+package ingresstest
+import ingress.*
+
+// A and B post once, C closes. Each has an independent cancellation task.
+// D is a conventional close, so even a cancelled C must eventually drain.
+// Request PCs: 0 pending, 1 withdrawn, 2 claimed, 3 owes the wake,
+// 4..6 finishing POSTED/FULL/SEALED, 7..9 finished. Add 10 to PCs 2..6
+// for a producer that has exited. D: 0 fast, 1 deferred, 2 owes, 3/4 done.
+// Owner: 0 active, 1 registered, 2 sleeping, 3 recheck, 4 drained.
+data World(val jobs: U64, val d: U64, val owner: U64, val history: U64,
+           val read: U64, val shut: Bool, val waiting: Bool, val token: Bool)
+
+fun initialWorld(): World = World(0u64,0u64,0u64,0u64,0u64,false,false,false)
+fun weight(id: U64): U64 = if (id == 0u64) { 1u64 } else if (id == 1u64) { 20u64 } else { 400u64 }
+fun pc(w: &World, id: U64): U64 = w.jobs / weight(id) % 20u64
+fun putPc(w: &mut World, id: U64, n: U64) {
+  val old = pc(w,id)
+  w.jobs = w.jobs - old * weight(id) + n * weight(id)
+}
+fun length(w: &World): U64 =
+  if (w.history == 0u64) { 0u64 } else if (w.history < 10u64) { 1u64 } else { 2u64 }
+fun bit(b: Bool): U64 = if (b) { 1u64 } else { 0u64 }
+fun debt(w: &World): U64 {
+  var n = bit(w.d == 2u64)
+  for (i in 0u64 until 3u64) { n = n + bit(pc(w,i) % 10u64 == 3u64) }
+  n
+}
+fun committed(n: U64): Bool = n == 3u64 || n == 4u64 || n == 7u64
+fun safeWorld(w: &World, cap: U64): Bool {
+  val h = w.history
+  val a = committed(pc(w,0u64) % 10u64)
+  val b = committed(pc(w,1u64) % 10u64)
+  val closes = bit(committed(pc(w,2u64) % 10u64)) + bit(w.d == 2u64 || w.d == 3u64)
+  if (h != 0u64 && h != 1u64 && h != 2u64 && h != 12u64 && h != 21u64) { return false }
+  if (a != (h == 1u64 || h > 10u64) || b != (h == 2u64 || h > 10u64) ||
+      closes != bit(w.shut) || w.read > length(w) || length(w) - w.read > cap) { return false }
+  val parked = w.owner == 1u64 || w.owner == 2u64
+  val cause = w.shut || w.read != length(w)
+  bit(w.waiting) + bit(w.token) + debt(w) == bit(parked) &&
+  (!parked || w.waiting != cause) && (w.owner != 3u64 || cause) &&
+  (w.owner != 4u64 || (w.shut && w.read == length(w)))
+}
+
+// Independent transition specification. No implementation decisions are
+// called here. Cancellation and dispatch contend at the receipt lock.
+fun advanceWorld(w: &mut World, op: U64, cap: U64, defect: U64): Bool {
+  if (op < 3u64) {
+    val n = pc(w,op)
+    val phase = n % 10u64
+    if (phase == 0u64) { putPc(w,op,2u64) }
+    else if (phase == 2u64) {
+      if (w.shut) { putPc(w,op,n + 4u64) }
+      else if (op < 2u64 && length(w) - w.read == cap) { putPc(w,op,n + 3u64) }
+      else {
+        if (op == 2u64) { w.shut = true }
+        else { w.history = w.history * 10u64 + op + 1u64 }
+        putPc(w,op,n + (if (w.waiting) { 1u64 } else { 2u64 }))
+        w.waiting = false
+      }
+    } else if (phase == 3u64) {
+      w.token = true
+      putPc(w,op,n + 1u64)
+    } else if (phase >= 4u64 && phase <= 6u64) { putPc(w,op,phase + 3u64) }
+    else { return false }
+  } else if (op < 6u64) {
+    val i = op - 3u64
+    val n = pc(w,i)
+    if (n == 0u64) { putPc(w,i,1u64) }
+    else if (n >= 2u64 && n <= 6u64) {
+      if (defect == 1u64 && n == 3u64) { putPc(w,i,4u64) } // abandoned claim
+      else if (defect == 2u64 && n == 3u64) { w.token = true } // second notifier
+      else if (defect == 3u64 && n == 4u64) { putPc(w,i,1u64) } // undo success
+      else { putPc(w,i,n + 10u64) }
+    } else { return false }
+  } else if (op == 6u64) {
+    if (w.d >= 3u64) { return false }
+    if (w.d == 2u64) { w.token = true; w.d = 3u64 }
+    else if (w.shut) { w.d = 4u64 }
+    else if (w.waiting && w.d == 0u64) {
+      w.d = 1u64
+      if (defect == 4u64) { w.waiting = false }
+    } else {
+      w.shut = true
+      w.d = if (w.waiting) { 2u64 } else { 3u64 }
+      w.waiting = false
+    }
+  } else if (w.owner == 0u64 || w.owner == 3u64) {
+    if (w.read < length(w)) { w.read = w.read + 1u64; w.owner = 0u64 }
+    else if (w.shut) { w.owner = 4u64 }
+    else { w.owner = 1u64; w.waiting = true }
+  } else if (w.owner == 1u64 || w.owner == 2u64) {
+    if (w.token) { w.token = false; w.owner = 3u64 }
+    else if (w.owner == 1u64) { w.owner = 2u64 }
+    else { return false }
+  } else { return false }
+  true
+}
+
+// Increasing rank rules out cycles, including livelock after cancellation.
+// Returning a detached result may reset its tens digit, never its units.
+fun rank(w: &World): U64 {
+  var n = w.d + w.read * 5u64 + w.owner
+  for (i in 0u64 until 3u64) {
+    val v = pc(w,i)
+    n = n + (v % 10u64) * 2u64 + v / 10u64
+  }
+  n
+}
+fun worldKey(w: &World): U64 {
+  val k = ((w.jobs * 5u64 + w.d) * 5u64 + w.owner) * 22u64 + w.history
+  (k * 3u64 + w.read) * 8u64 + bit(w.shut) * 4u64 + bit(w.waiting) * 2u64 + bit(w.token) + 1u64
+}
+
+// Linear probing compares full keys. Table exhaustion is a failed run.
+fun visit(table: &mut Buf<U64>, k: U64): U64 {
+  var at = (k *% 11400714819323198485u64) >> 45u64
+  for (i in 0u64 until table.len) {
+    if (table[at] == k) { return 0u64 }
+    if (table[at] == 0u64) { table[at] = k; return 1u64 }
+    at = (at + 1u64) % table.len
+  }
+  2u64
+}
+
+data Prefix(val world: World, val lo: U64, val hi: U64, val size: U64)
+fun extend(t: &Prefix, w: World, op: U64): Prefix {
+  if (t.size < 20u64) { Prefix(w,t.lo * 8u64 + op,t.hi,t.size + 1u64) }
+  else { Prefix(w,t.lo,t.hi * 8u64 + op,t.size + 1u64) }
+}
+fun action(t: &Prefix, index: U64): U64 {
+  val end = if (t.size > 20u64) { 20u64 } else { t.size }
+  if (index < end) { (t.lo >> ((end - index - 1u64) * 3u64)) & 7u64 }
+  else { (t.hi >> ((t.size - index - 1u64) * 3u64)) & 7u64 }
+}
+
+export suspend fun exhaustive(cap: U64, defect: U64): U64 {
+  if (cap == 0u64 || cap > 2u64) { return 0u64 }
+  val bell = Channel<U64>(1u64)
+  var table = Buf<U64>.withCapacity(524288u64)
+  for (i in 0u64 until 524288u64) { table.push(0u64) }
+  var todo = Buf<Prefix>()
+  val start = initialWorld()
+  if (!safeWorld(start,cap) || visit(table,worldKey(start)) != 1u64) { return 0u64 }
+  todo.push(Prefix(start,0u64,0u64,0u64))
+  var index = 0u64
+  var edges = 0u64
+  var ends = 0u64
+  while (index < todo.len) decreases (table.len - index) {
+    val t = todo[index]
+    index = index + 1u64
+    val before = edges
+    for (op in 0u64 until 8u64) {
+      var w = t.world
+      if (advanceWorld(w,op,cap,defect)) {
+        edges = edges + 1u64
+        if (!safeWorld(w,cap)) { return 100u64 + op }
+        if (rank(w) <= rank(t.world) || t.size >= 40u64) { return 20u64 }
+        val next = extend(t,w,op)
+        if (defect == 0u64 && !replayPrefix(next,cap,bell)) { return 1000u64 + edges }
+        val add = visit(table,worldKey(w))
+        if (add == 2u64) { return 30u64 }
+        if (add == 1u64) { todo.push(next) }
+      }
+    }
+    if (edges == before) {
+      if (t.world.owner != 4u64 || t.world.d < 3u64) { return 40u64 }
+      ends = ends + 1u64
+    }
+  }
+  todo.len * 100000000000u64 + edges * 10000u64 + ends
+}
+
+fun expectedReceipt(n: U64): U64 {
+  if (n == 0u64) { PENDING }
+  else if (n == 1u64) { CANCELLED_REQUEST }
+  else if (n >= 10u64) { DETACHED }
+  else if (n < 7u64) { RUNNING }
+  else { n - 6u64 }
+}
+
+suspend fun receiptEdge(q: &Ingress, req: &Request, before: U64, after: U64, cancel: Bool): Bool {
+  val phase = before % 10u64
+  if (cancel) {
+    if (cancelRequest(req) != expectedReceipt(after)) { return false }
+  } else if (phase == 0u64) {
+    if (!req.receipt.begin()) { return false }
+  } else if (phase == 2u64) {
+    val result = attempt(q,req.post,req.closing,true)
+    val dest = after % 10u64
+    if (result != (if (dest == 3u64) { NOTIFY } else { dest - 3u64 })) { return false }
+  } else if (phase == 3u64) {
+    if (complete(q,NOTIFY) != POSTED) { return false }
+  } else if (req.receipt.finish(phase - 3u64) != expectedReceipt(after)) { return false }
+  // A duplicate start cannot steal the worker or revive a terminal ticket.
+  !req.receipt.begin() && requestStatus(req) == expectedReceipt(after)
+}
+
+fun readHead(q: &Ingress, w: &World, wait: Bool): Bool {
+  var p = blank()
+  val r = q.gate.take(p,wait)
+  if (w.read == length(w)) {
+    return r == (if (w.shut) { SEALED } else { PARKED })
+  }
+  val id = if (w.history > 10u64 && w.read == 0u64) { w.history / 10u64 } else { w.history % 10u64 }
+  r == POSTED && intact(p,id,17u64)
+}
+
+// Reuse the empty bell across prefixes. Destructively observe registration,
+// closure and every residual FIFO element at the end of each edge replay.
+suspend fun replayPrefix(t: &Prefix, cap: U64, bell: Channel<U64>): Bool {
+  val q = Ingress(newGate(cap),bell)
+  val a = postRequest(record(1u64,17u64))
+  val b = postRequest(record(2u64,17u64))
+  val c = closeRequest()
+  var w = initialWorld()
+  for (i in 0u64 until t.size) {
+    val op = action(t,i)
+    val prev = w
+    if (!advanceWorld(w,op,cap,0u64)) { return false }
+    if (op < 6u64) {
+      val id = op % 3u64
+      // Locked state is embedded. Borrow the original receipt at every step.
+      val from = pc(prev,id)
+      val dest = pc(w,id)
+      val ok = if (id == 0u64) { receiptEdge(q,a,from,dest,op >= 3u64) }
+        else if (id == 1u64) { receiptEdge(q,b,from,dest,op >= 3u64) }
+        else { receiptEdge(q,c,from,dest,op >= 3u64) }
+      if (!ok) { return false }
+    } else if (op == 6u64) {
+      if (prev.d == 2u64) {
+        if (complete(q,NOTIFY) != POSTED) { return false }
+      } else {
+        val r = attempt(q,blank(),true,prev.d == 1u64)
+        val expected = if (w.d == 1u64) { DEFER } else if (w.d == 2u64) { NOTIFY }
+          else if (w.d == 3u64) { POSTED } else { SEALED }
+        if (r != expected) { return false }
+      }
+    } else if (prev.owner == 0u64 || prev.owner == 3u64) {
+      if (!readHead(q,prev,prev.owner == 0u64)) { return false }
+    } else if (prev.token && bell.receive() != 1u64) { return false }
+  }
+  if (worldKey(w) != worldKey(t.world)) { return false }
+  if (w.token && bell.receive() != 1u64) { return false }
+  if (w.waiting && attempt(q,blank(),false,false) != DEFER) { return false }
+  val expectedSeal = if (w.shut) { SEALED } else if (w.waiting) { NOTIFY } else { POSTED }
+  if (q.gate.seal(true) != expectedSeal) { return false }
+  for (i in w.read until length(w)) {
+    if (!readHead(q,w,false)) { return false }
+    w.read = w.read + 1u64
+  }
+  var p = blank()
+  pollIngress(q,p) == SEALED
+}

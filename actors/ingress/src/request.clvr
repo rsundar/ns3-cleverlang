@@ -1,0 +1,52 @@
+package ingress
+
+// One shot. A fresh request is required even after FULL. Once the worker
+// takes responsibility, withdrawing the producer cannot revoke the command.
+const PENDING: U64 = 8u64
+const RUNNING: U64 = 9u64
+const DETACHED: U64 = 10u64
+const CANCELLED_REQUEST: U64 = 11u64
+
+fun terminalResult(r: U64): Bool = r == POSTED || r == FULL || r == SEALED
+fun startState(s: U64): U64 = if (s == PENDING) { RUNNING } else { s }
+fun cancelState(s: U64): U64 =
+  if (s == PENDING) { CANCELLED_REQUEST } else if (s == RUNNING) { DETACHED } else { s }
+fun finishState(s: U64, r: U64): U64 =
+  if ((s == RUNNING || s == DETACHED) && terminalResult(r)) { r } else { s }
+
+// This lock never nests with the ring lock. Only the winning worker may
+// execute the gate operation. Duplicate submissions observe the current state.
+locked class Receipt(var state: U64) {
+  fun begin(): Bool {
+    val won = state == PENDING
+    state = startState(state)
+    won
+  }
+  fun withdraw(): U64 {
+    state = cancelState(state)
+    state
+  }
+  fun finish(r: U64): U64 {
+    state = finishState(state,r)
+    state
+  }
+  fun read(): U64 = state
+}
+
+data Request(val receipt: Locked<Receipt>, val post: Post, val closing: Bool)
+fun postRequest(p: Post): Request = Request(Receipt(PENDING).share(),p,false)
+fun closeRequest(): Request = Request(Receipt(PENDING).share(),blank(),true)
+fun cancelRequest(req: &Request): U64 = req.receipt.withdraw()
+fun requestStatus(req: &Request): U64 = req.receipt.read()
+
+suspend fun dispatch(q: &Ingress, req: &Request): U64 {
+  scope {
+    val worker = spawn {
+      if (req.receipt.begin()) {
+        val r = commitAndNotify(q,req.post,req.closing)
+        req.receipt.finish(r)
+      } else { requestStatus(req) }
+    }
+    worker.await()
+  }
+}

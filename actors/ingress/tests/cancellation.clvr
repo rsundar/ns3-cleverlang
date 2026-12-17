@@ -1,0 +1,86 @@
+package ingresstest
+import ingress.*
+
+// The original producer could leave between the gate and the bell. Neither
+// an unrelated poster nor a subsequent close could recover its lost claim.
+export suspend fun stranded(closing: U64): U64 {
+  val q = openIngress(2u64)
+  var p = blank()
+  if (q.gate.take(p,true) != PARKED) { return 0u64 }
+  scope {
+    val gone = spawn {
+      if (closing == 1u64) { q.gate.seal(true) } else { q.gate.offer(record(1u64,0u64),true) }
+    }
+    if (gone.await() == NOTIFY) {
+      closeIngress(q)
+      val ch = q.bell
+      ch.receive()
+    } else { 0u64 }
+  }
+}
+
+// Pause a protected worker just after it claimed the bell. The task that
+// requested cancellation must exit before the worker is allowed to continue.
+export suspend fun abandon(closing: U64): U64 {
+  val q = openIngress(2u64)
+  var p = blank()
+  if (q.gate.take(p,true) != PARKED) { return 0u64 }
+  val req = if (closing == 1u64) { closeRequest() } else { postRequest(record(1u64,7u64)) }
+  val ready = Channel<U64>(1u64)
+  val go = Channel<U64>(1u64)
+  var ok = true
+  scope {
+    val producer = spawn {
+      val claim = ready.receive()
+      val r = cancelRequest(req)
+      claim == NOTIFY && r == DETACHED && cancelRequest(req) == DETACHED
+    }
+    val worker = spawn {
+      val won = req.receipt.begin()
+      val claim = attempt(q,req.post,req.closing,true)
+      ready.send(claim)
+      go.receive()
+      val r = complete(q,claim)
+      won && req.receipt.finish(r) == POSTED
+    }
+    if (!producer.await() || requestStatus(req) != DETACHED || dispatch(q,req) != DETACHED) { ok = false }
+    val result = closeIngress(q)
+    if (result != (if (closing == 1u64) { SEALED } else { POSTED })) { ok = false }
+    go.send(1u64)
+    val bell = q.bell
+    if (bell.receive() != 1u64 || !worker.await() || cancelRequest(req) != POSTED) { ok = false }
+    if (closing == 0u64 && (pollIngress(q,p) != POSTED || !intact(p,1u64,7u64))) { ok = false }
+    if (pollIngress(q,p) != SEALED) { ok = false }
+  }
+  if (ok) { 1u64 } else { 0u64 }
+}
+
+// Concurrent duplicate dispatch, cancellation and owner wake. The second
+// dispatch must never duplicate an accepted operation.
+export suspend fun contest(closing: U64): U64 {
+  val q = openIngress(1u64)
+  val req = if (closing == 1u64) { closeRequest() } else { postRequest(record(1u64,9u64)) }
+  var p = blank()
+  var ok = true
+  scope {
+    val host = spawn {
+      scope {
+        spawn { dispatch(q,req) }
+        spawn { dispatch(q,req) }
+        spawn { cancelRequest(req) }
+        spawn { cancelRequest(req) }
+      }
+      closeIngress(q)
+    }
+    val first = awaitIngress(q,p)
+    val sealed = host.await()
+    val end = requestStatus(req)
+    if (end != POSTED && end != CANCELLED_REQUEST) { ok = false }
+    if (cancelRequest(req) != end || dispatch(q,req) != end) { ok = false }
+    if (end == POSTED && closing == 0u64) {
+      if (first != POSTED || !intact(p,1u64,9u64) || awaitIngress(q,p) != SEALED) { ok = false }
+    } else if (first != SEALED) { ok = false }
+    if (sealed != (if (end == POSTED && closing == 1u64) { SEALED } else { POSTED })) { ok = false }
+  }
+  if (ok) { 1u64 } else { 0u64 }
+}

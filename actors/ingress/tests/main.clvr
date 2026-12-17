@@ -25,8 +25,8 @@ suspend fun main(io: Io) {
       val op = tape[i].toU64()
       if (op == 0u64) { break }
       var r = 0u64
-      if (op <= 4u64) { r = q.gate.offer(record(op, 100u64 + op)) }
-      else if (op == 5u64) { r = q.gate.seal() }
+      if (op <= 4u64) { r = q.gate.offer(record(op, 100u64 + op),true) }
+      else if (op == 5u64) { r = q.gate.seal(true) }
       else if (op == 6u64 || op == 7u64) { r = pop(q,op == 6u64) }
       else if (op == 8u64) { r = complete(q, owed); owed = 0u64 }
       else if (op == 9u64) { val bell = q.bell; r = bell.receive() }
@@ -34,7 +34,7 @@ suspend fun main(io: Io) {
       row[i - 1u64] = r.truncU8()
     }
     if (races(tape,row,0u64)) { row[0u64] = 255u8 }
-    row[31u64] = q.gate.seal().truncU8()
+    row[31u64] = q.gate.seal(true).truncU8()
     for (i in 32u64 until 37u64) {
       val r = pop(q,false)
       row[i] = r.truncU8()

@@ -69,7 +69,7 @@ For the finite control programs, each client operation advances a program counte
 
 ### Embedding and compatibility checks
 
-The [concurrent ingress package](ingress/README.md) adds 16 kernel laws, four finite graphs, native queue replays, memory histories, explicit deadlock controls and sanitizer runs. These counts are separate from the core totals below. Run `python3 -B verify.py --ingress` for these checks alone.
+The [concurrent ingress package](ingress/README.md) adds 27 kernel laws, four queue graphs and two [cancellation graphs](ingress/README.md#cancellation-graphs), native queue replays, memory histories, explicit deadlock controls and sanitizer runs. These counts are separate from the core totals below. Run `python3 -B verify.py --ingress` for these checks alone.
 
 A separate [parking model](conformance/parking.py) checks the original split-registration design with two producers publishing twice each. It covers 751 states and 1,808 edges. All paths drain under the model’s sequentially consistent actions. Removing the recheck, signalling before publication or losing a wake between registration and parking each produce a stuck witness. This model is separate from the seven native-replayed graphs. See the [owner protocol](integration.md#parking-a-host).
 
