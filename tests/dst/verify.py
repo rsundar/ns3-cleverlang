@@ -1,4 +1,4 @@
-"""Verify the serial models, production worker steps and GIL-independent virtual clocks."""
+"""Verify the serial models, actor runtime, production worker steps and GIL-independent virtual clocks."""
 import argparse
 import itertools
 import os
@@ -83,10 +83,15 @@ def verify(tmp, replay, steps=False, scenario=None):
     else:
         if not steps:
             prove(tmp)
+            from actors.check import check_actors
+            check_actors(tmp, CLEVER, ROOT)
         corpus = FIXTURE + b"".join(f"1 {i}\n".encode() for i in range(729))
         corpus += b"".join(f"2 {i}\n".encode() for i in [*range(1024), 2**31, 2**32 - 1])
     build(tmp)
     reference = compare(tmp / "acceptance", "serial", corpus)
+    if not steps and not replay:
+        from actors.check import check_mailboxes
+        check_mailboxes(tmp, reference)
     check_steps(tmp, CLEVER, ROOT, corpus=corpus, reference=reference, compare=compare,
                 replay=bool(replay))
     if steps:
@@ -114,9 +119,15 @@ def verify(tmp, replay, steps=False, scenario=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--actors", action="store_true", help="verify the general distributed actor runtime")
+    actions.add_argument("--actor-scenario", help="replay one virtual actor tape")
     actions.add_argument("--steps", action="store_true", help="run the Phase 2 baseline and corpus")
     actions.add_argument("--scenario", help="show a named virtual host trace")
     actions.add_argument("--replay", nargs=2, metavar=("PROFILE", "SEED"))
     with tempfile.TemporaryDirectory(prefix="ns3-dst-") as path:
         args = parser.parse_args()
-        verify(Path(path), args.replay, args.steps, args.scenario)
+        if args.actors or args.actor_scenario:
+            from actors.check import check_actors
+            check_actors(Path(path), CLEVER, ROOT, args.actor_scenario)
+        else:
+            verify(Path(path), args.replay, args.steps, args.scenario)

@@ -2,6 +2,10 @@
 
 A CleverLang rewrite of the ns-3 event engine with a native pthread runtime.
 
+The independent [distributed actor runtime](actors/README.md) implements a subset of BEAM messaging semantics in CleverLang. Run `python3 -B tests/dst/verify.py --actors` for its proofs, deterministic interleavings and two-process TCP test. The full DST command also replays the serial callback corpus through actor mailboxes.
+
+[Runtime architecture and BEAM checklist](architecture.md) · [Agent handoff](architecture.md#handoff)
+
 ## Event scheduler benchmarks
 
 With **one million events pending**, the native runtime processed one million replacements in **180.13 ms**. That gives it **1.80× the throughput** of ns-3's default Map scheduler and **1.05×** that of reverse Calendar, the fastest ns-3 scheduler in this comparison.

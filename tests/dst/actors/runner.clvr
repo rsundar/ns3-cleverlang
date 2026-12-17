@@ -1,0 +1,99 @@
+package actortest
+
+import actors.*
+
+// The complete tape is prepared outside the native process. The only source
+// of time is ADVANCE. A transfer traverses the production wire codec.
+fun transfer(src: &mut Node, dst: &mut Node, fault: U64): U64 {
+  val f = front(src, dst.id)
+  if (f.seq == 0u64) { return IDLE }
+  var bytes = encodeFrame(f)
+  if (fault == 1u64) { bytes[0u64] = 0u8 }
+  if (fault == 2u64) { bytes[8u64] = 0u8 }
+  if (fault == 3u64) { bytes.truncate(71u64) }
+  if (fault == 4u64) { bytes[16u64] = bytes[16u64] +% 1u8 }
+  val decoded = decodeFrame(bytes)
+  val r = acceptFrame(dst, src.id, decoded)
+  if (r != OK) { return r }
+  if (sent(src, dst.id, f.seq) != OK) { return INVALID }
+  if (fault == 5u64) { return acceptFrame(dst, src.id, decoded) }
+  OK
+}
+
+fun act(n: &mut Node, other: &mut Node, op: U64, p: U64, q: U64, x: U64, y: U64): ResultStep {
+  if (op == 5u64) { return step(n) }
+  val code = if (op == 1u64) { spawnActor(n) }
+    else if (op == 2u64) { send(n, p, q, x, y) }
+    else if (op == 3u64) { transfer(n, other, p) }
+    else if (op == 4u64) { arm(n, p, q, x) }
+    else if (op == 6u64) { advance(n, p) }
+    else if (op == 7u64) { monitor(n, p, q) }
+    else if (op == 8u64) { stopActor(n, p) }
+    else if (op == 9u64) { disconnect(n, other.id) }
+    else { INVALID }
+  ResultStep(code, emptySignal())
+}
+
+fun observe(b: &mut Buf<U8>, n: &Node) {
+  pushWord(b, n.now)
+  pushWord(b, n.inbox.len)
+  pushWord(b, n.wire.len)
+  pushWord(b, n.watching.len)
+  pushWord(b, n.observers.len)
+  val l = n.links[2u64 - n.id]
+  pushWord(b, l.issued)
+  pushWord(b, l.accepted)
+  pushWord(b, if (l.connected) { 1u64 } else { 0u64 })
+}
+
+fun main(io: &mut Io) {
+  if (io.args.len() > 0u64) {
+    var cfg = Bytes.zeros(8u64)
+    if (io.inp.read(cfg) != 8u64) { return }
+    val port = readWord(cfg, 0u64)
+    var c = 0u64
+    if (port == 0u64) {
+      val l = io.net.listen(0u64)
+      if (l == 0u64) { return }
+      val bound = io.net.port(l)
+      io.out.printU64(bound)
+      c = io.net.accept(l)
+      io.net.close(l)
+    } else { c = io.net.connectTimeout(b"127.0.0.1", port, 3000u64) }
+    if (c == 0u64) { return }
+    io.net.setNoDelay(c, 1u64)
+    val good = exchange(io.net, c, port != 0u64)
+    io.net.close(c)
+    if (good) { io.out.println(b"drained") }
+    return
+  }
+  var a = node(1u64, 2u64, 7u64, 2u64)
+  var b = node(2u64, 2u64, 7u64, 2u64)
+  var cmd = Bytes.zeros(48u64)
+  for (index in 0u64 until 1000000u64) {
+    if (io.inp.read(cmd) != 48u64) { return }
+    val op = readWord(cmd, 0u64)
+    val side = readWord(cmd, 8u64)
+    val p = readWord(cmd, 16u64)
+    val q = readWord(cmd, 24u64)
+    val x = readWord(cmd, 32u64)
+    val y = readWord(cmd, 40u64)
+    if (op == 0u64) {
+      a = node(1u64, 2u64, 7u64, p)
+      b = node(2u64, 2u64, 7u64, p)
+    } else {
+      val r = if (side == 1u64) { act(a, b, op, p, q, x, y) } else { act(b, a, op, p, q, x, y) }
+      var row = Bytes()
+      pushWord(row, r.status)
+      pushWord(row, r.signal.kind)
+      pushWord(row, r.signal.src)
+      pushWord(row, r.signal.dst)
+      pushWord(row, r.signal.tag)
+      pushWord(row, r.signal.value)
+      pushWord(row, r.signal.ref)
+      observe(row, a)
+      observe(row, b)
+      io.out.write(row)
+    }
+  }
+}

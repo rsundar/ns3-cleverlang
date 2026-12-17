@@ -1,0 +1,85 @@
+package actortest
+
+import actors.*
+
+law next_only(last: U64, seq: U64):
+  (sequence(last, seq) == OK) == (seq > last && seq -% last == 1u64)
+  proof by bv
+
+law no_replay(last: U64, seq: U64):
+  seq == 0u64 || seq > last || sequence(last, seq) == STALE
+  proof by bv
+
+law selective(tag: U64, filter: U64):
+  !matches(filter, tag) || filter == ANY || filter == tag
+  proof by bv
+
+law reserved_tags(tag: U64):
+  !userTag(tag) || (tag != DOWN && tag != ANY)
+  proof by bv
+
+fun orderedExit(): Bool {
+  var a = node(1u64, 2u64, 9u64, 1u64)
+  var b = node(2u64, 2u64, 9u64, 1u64)
+  val listener = spawnActor(a)
+  val worker = spawnActor(b)
+  val ref = monitor(a, listener, worker)
+  val watched = transfer(a, b, 0u64)
+  val queued = send(b, worker, listener, 8u64, 42u64)
+  val stopped = stopActor(b, worker)
+  val first = transfer(b, a, 5u64)
+  val last = transfer(b, a, 0u64)
+  arm(a, listener, ANY, 0u64)
+  val x = step(a)
+  arm(a, listener, ANY, 0u64)
+  val y = step(a)
+  ref == 1u64 && watched == OK && queued == OK && stopped == OK &&
+    first == STALE && last == OK && x.status == OK && x.signal.value == 42u64 && y.status == OK &&
+    y.signal.tag == DOWN && y.signal.ref == ref && y.signal.value == NORMAL &&
+    a.inbox.len == 0u64 && a.watching.len == 0u64 && b.wire.len == 0u64
+}
+
+law ordered_exit_trace(): orderedExit() proof by decide
+
+test "two different incoming links may make progress independently" {
+  var a = node(1u64, 3u64, 7u64, 1u64)
+  var b = node(2u64, 3u64, 7u64, 1u64)
+  var c = node(3u64, 3u64, 7u64, 1u64)
+  val p = spawnActor(a)
+  val q = spawnActor(b)
+  val r = spawnActor(c)
+  check(send(a, p, r, 1u64, 10u64) == OK)
+  check(send(b, q, r, 1u64, 20u64) == OK)
+  check(acceptFrame(c, 2u64, front(a, 3u64)) == INVALID)
+  check(transfer(b, c, 0u64) == OK)
+  check(transfer(a, c, 0u64) == BLOCKED)
+  check(arm(c, r, ANY, NEVER) == OK && step(c).signal.value == 20u64)
+  check(transfer(a, c, 0u64) == OK)
+  check(arm(c, r, ANY, NEVER) == OK && step(c).signal.value == 10u64)
+}
+
+law pid_fields(id: U64, number: U64):
+  id >= STRIDE || number >= STRIDE ||
+  (home(id *% STRIDE +% number) == id && slot(id *% STRIDE +% number) == number)
+  proof by bv
+
+law gap_rejected(last: U64, seq: U64):
+  seq <= last || seq -% last <= 1u64 || sequence(last, seq) == GAP
+  proof by bv
+
+test "invalid configuration, wrong session, forged control and stale PIDs" {
+  var bad = node(1u64, 256u64, 1u64, 4096u64)
+  check(spawnActor(bad) == 0u64)
+  var n = node(1u64, 2u64, 1u64, 1u64)
+  val p = spawnActor(n)
+  val q = 2u64 * STRIDE + 1u64
+  val m = Signal(DATA, q, p, 3u64, 8u64, 0u64)
+  check(acceptFrame(n, 2u64, Frame(2u64, 1u64, m)) == INVALID)
+  val forged = Signal(DIED, q, p, DOWN, NORMAL, 1u64)
+  check(acceptFrame(n, 2u64, Frame(1u64, 1u64, forged)) == INVALID)
+  check(n.inbox.len == 0u64 && n.links[1u64].accepted == 0u64)
+  check(stopActor(n, p) == OK)
+  val next = spawnActor(n)
+  check(p != next && send(n, next, p, 1u64, 1u64) == OK && n.inbox.len == 0u64)
+  check(acceptFrame(n, 2u64, Frame(1u64, 1u64, m)) == OK && n.inbox.len == 0u64)
+}

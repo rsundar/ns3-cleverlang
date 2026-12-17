@@ -1,0 +1,45 @@
+package actortest
+
+import actors.*
+
+// Two native processes. A caller sends numbered requests and monitors the
+// responder. The final reply must be observed before its normal DOWN.
+fun exchange(net: &mut Net, c: U64, client: Bool): Bool {
+  if (net.setNonBlock(c) == fsFail) { return false }
+  val id = if (client) { 1u64 } else { 2u64 }
+  var n = node(id, 2u64, 9u64, 2u64)
+  val me = spawnActor(n)
+  val peer = 3u64 - id
+  val remote = peer * STRIDE + 1u64
+  var link = stream(peer, c)
+  if (client) {
+    if (monitor(n, me, remote) != 1u64 || send(n, me, remote, 10u64, 1u64) != OK) { return false }
+  }
+  arm(n, me, ANY, NEVER)
+  var next = 1u64
+  for (tick in 0u64 until 5000000u64) {
+    // Force fragmentation in both directions independently of the OS.
+    val status = pump(n, net, link, if (client) { 7u64 } else { 11u64 })
+    if (status != OK && status != IDLE && status != BLOCKED) { return false }
+    if (!client && next == 65u64 && n.wire.len == 0u64) { return true }
+    val r = step(n)
+    if (r.status == OK) {
+      val m = r.signal
+      if (m.src != remote || m.dst != me) { return false }
+      if (client && next == 65u64) {
+        return m.tag == DOWN && m.ref == 1u64 && m.value == NORMAL &&
+          n.watching.len == 0u64 && n.inbox.len == 0u64 && n.wire.len == 0u64
+      }
+      if (m.value != next || m.tag != (if (client) { 20u64 } else { 10u64 })) { return false }
+      if (!client && send(n, me, remote, 20u64, next) != OK) { return false }
+      next = next + 1u64
+      if (!client && next == 65u64) {
+        if (stopActor(n, me) != OK) { return false }
+      } else {
+        if (client && next <= 64u64 && send(n, me, remote, 10u64, next) != OK) { return false }
+        if (arm(n, me, ANY, NEVER) != OK) { return false }
+      }
+    }
+  }
+  false
+}

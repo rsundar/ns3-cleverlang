@@ -1,0 +1,41 @@
+package actors
+
+// Plain fixed-size frames. U64 fields in little endian, including version.
+const VERSION: U64 = 1u64
+const FRAME_SIZE: U64 = 72u64
+
+fun pushWord(b: &mut Buf<U8>, word: U64) {
+  var v = word
+  for (i in 0u64 until 8u64) {
+    b.push(v.truncU8())
+    v = v / 256u64
+  }
+}
+fun readWord(b: &Bytes, offset: U64): U64 {
+  var v = 0u64
+  for (i in 0u64 until 8u64) { v = v * 256u64 + b[offset + (7u64-i)].toU64() }
+  v
+}
+
+fun encodeFrame(f: Frame): Bytes {
+  var b = Bytes()
+  pushWord(b, VERSION)
+  pushWord(b, f.session)
+  pushWord(b, f.seq)
+  pushWord(b, f.signal.kind)
+  pushWord(b, f.signal.src)
+  pushWord(b, f.signal.dst)
+  pushWord(b, f.signal.tag)
+  pushWord(b, f.signal.value)
+  pushWord(b, f.signal.ref)
+  b
+}
+
+fun decodeFrame(b: &Bytes): Frame {
+  if (b.len != FRAME_SIZE || readWord(b, 0u64) != VERSION) {
+    return Frame(0u64, 0u64, emptySignal())
+  }
+  Frame(readWord(b, 8u64), readWord(b, 16u64),
+        Signal(readWord(b, 24u64), readWord(b, 32u64), readWord(b, 40u64),
+               readWord(b, 48u64), readWord(b, 56u64), readWord(b, 64u64)))
+}

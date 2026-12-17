@@ -1,0 +1,49 @@
+package actors
+
+// Caller owns one connected socket per peer, configured with setNonBlock.
+// Advance each direction at most once per turn. Partial TCP frames survive
+// yields. A blocked destination stops reads without losing the current frame.
+data Stream(val peer: U64, val handle: U64, val input: Bytes, val have: U64, val written: U64)
+
+fun stream(peer: U64, handle: U64): Stream = Stream(peer, handle, Bytes.zeros(FRAME_SIZE), 0u64, 0u64)
+
+fun pump(n: &mut Node, net: &mut Net, s: &mut Stream, chunk: U64): U64 {
+  if (s.peer == n.id || s.peer == 0u64 || s.peer > n.links.len || chunk == 0u64) { return INVALID }
+  if (!n.links[s.peer - 1u64].connected) { return OFFLINE }
+  var result = IDLE
+  val head = front(n, s.peer)
+  if (head.seq != 0u64) {
+    val bytes = encodeFrame(head)
+    val remaining = FRAME_SIZE - s.written
+    val count = if (chunk < remaining) { chunk } else { remaining }
+    val size = net.send(s.handle, bytes.sub(s.written, count))
+    if (size != netAgain) {
+      if (size == 0u64 || size > count) { disconnect(n, s.peer); return OFFLINE }
+      s.written = s.written + size
+      if (s.written == FRAME_SIZE) {
+        sent(n, s.peer, head.seq)
+        s.written = 0u64
+      }
+      result = OK
+    }
+  }
+  if (s.have < FRAME_SIZE) {
+    val remaining = FRAME_SIZE - s.have
+    val count = if (chunk < remaining) { chunk } else { remaining }
+    val size = net.recv(s.handle, s.input.sub(s.have, count))
+    if (size != netAgain) {
+      if (size == 0u64 || size > count) {
+        disconnect(n, s.peer)
+        return if (s.have == 0u64) { OFFLINE } else { INVALID }
+      }
+      s.have = s.have + size
+      result = OK
+    }
+  }
+  if (s.have < FRAME_SIZE) { return result }
+  val status = acceptFrame(n, s.peer, decodeFrame(s.input))
+  if (status == BLOCKED) { return BLOCKED }
+  if (status != OK && status != STALE) { disconnect(n, s.peer); return status }
+  s.have = 0u64
+  status
+}
