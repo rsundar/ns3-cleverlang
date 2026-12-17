@@ -125,40 +125,80 @@ fun removeHead(q: &mut Pending, fifo: Bool) {
   }
 }
 
-// Only a committed head is removed. The mutex decision includes the due
-// check and protects pause and close. Hard mode samples again before dispatch.
+// A worker owns its buffers for its entire lifetime. Only the host can
+// commit a choice. A yielding host returns PARK or TIMED without mutation.
+const MISSED: U32 = 5u32
+const EXHAUSTED: U32 = 6u32
+data Worker(val queue: Pending, val now: U64, val registered: U64, val processed: U64,
+            val admitted: Bool, val pendingLimit: U64)
+
+fun worker(capacity: U32): Worker {
+  val bound = ns3Capacity(capacity)
+  val n = if (bound == 0u64) { 0u64 } else { capacity.toU64() }
+  Worker(pendingQueue(n), 0u64, 0u64, 0u64, false, bound)
+}
+
+fun inspectHead(q: &Pending, fifo: Bool): Key =
+  if (fifo) { q.front[q.first] }
+  else if (q.heap.len > 0u64) { q.heap[0u64] } else { Key(EMPTY, 0u32, 0u32) }
+
+fun peekWorker(s: &Worker): Key = inspectHead(s.queue, orderedFirst(s.queue))
+
+// One nonblocking transition. The caller supplies the grant returned by
+// the host for this head. The final clock sample is used only for hard
+// dispatch. There is no clock read, callback or lock in this transition.
+private fun commit(s: &mut Worker, fifo: Bool, head: Key, g: Grant, hard: Bool, limit: U64): U32 {
+  if (s.pendingLimit == 0u64 || s.processed >= MAX_EVENTS) { return EXHAUSTED }
+  if (g.choice == TAKE) {
+    if (s.registered >= MAX_EVENTS || s.registered - s.processed >= s.pendingLimit ||
+        g.tick < s.now || g.tick > MAX_TICK) { return EXHAUSTED }
+    val uid = (s.registered + FIRST_UID.toU64()).truncU32()
+    insert(s.queue, Key(g.tick, uid, g.label))
+    s.registered = s.registered + 1u64
+    s.admitted = true
+  } else if (g.choice == DISPATCH) {
+    if (head.tick == EMPTY) { return EXHAUSTED }
+    if (hard && clockDistance(g.tick, head.tick) > limit) { return MISSED }
+    removeHead(s.queue, fifo)
+    s.now = head.tick
+    s.processed = s.processed + 1u64
+    s.admitted = false
+  }
+  g.choice
+}
+
+fun workerStep(s: &mut Worker, g: Grant, hard: Bool, limit: U64): U32 {
+  val fifo = orderedFirst(s.queue)
+  val head = inspectHead(s.queue, fifo)
+  commit(s, fifo, head, g, hard, limit)
+}
+
+// Reuse the inspected head across host arbitration and commit. The sole
+// owner cannot change its pending queue inside waitNext. Only a successful
+// dispatch is delivered. A hard miss leaves the binding for cleanup.
+fun hostStep(s: &mut Worker, host: &mut Driver, port: U64, hard: Bool, limit: U64): U32 {
+  if (s.pendingLimit == 0u64 || s.processed >= MAX_EVENTS) { return EXHAUSTED }
+  val fifo = orderedFirst(s.queue)
+  val head = inspectHead(s.queue, fifo)
+  val choice = host.waitNext(port, head.tick, head.slot, s.now, s.admitted)
+  val tick = if (choice == TAKE) { host.tick(port) }
+             else if (hard && choice == DISPATCH) { host.finalClock(port) } else { 0u64 }
+  val index = if (choice == TAKE) { host.label(port) } else { 0u32 }
+  val result = commit(s, fifo, head, Grant(choice, tick, index), hard, limit)
+  if (result == DISPATCH) { host.deliver(port, head.tick, head.slot) }
+  result
+}
+
+// The pthread adapter rechecks its wait predicate under the mutex. Only
+// TAKE and DISPATCH consume another iteration of this blocking loop.
 export fun ns3Drive(host: &mut Driver, port: U64, hard: Bool, limit: U64,
                     capacity: U32): U32 {
-  val pendingLimit = ns3Capacity(capacity)
-  if (pendingLimit == 0u64) { return 2u32 }
-  var q = pendingQueue(capacity.toU64())
-  var now = 0u64
-  var registered = 0u64
-  var processed = 0u64
-  var admitted = false
-  while (processed < MAX_EVENTS) decreases (2u64 * MAX_EVENTS - registered - processed) {
-    val fifo = orderedFirst(q)
-    val head = if (fifo) { q.front[q.first] }
-               else if (q.heap.len > 0u64) { q.heap[0u64] } else { Key(EMPTY, 0u32, 0u32) }
-    val choice = host.waitNext(port, head.tick, head.slot, now, admitted)
-    if (choice == CLOSED) { return 0u32 }
-    if (choice == TAKE) {
-      val tick = host.tick(port)
-      if (registered >= MAX_EVENTS || registered - processed >= pendingLimit || tick < now || tick > MAX_TICK) {
-        return 2u32
-      }
-      val index = host.label(port)
-      insert(q, Key(tick, (registered + FIRST_UID.toU64()).truncU32(), index))
-      registered = registered + 1u64
-      admitted = true
-    } else {
-      if (hard && clockDistance(host.finalClock(port), head.tick) > limit) { return 1u32 }
-      removeHead(q, fifo)
-      now = head.tick
-      processed = processed + 1u64
-      admitted = false
-      host.deliver(port, now, head.slot)
-    }
+  var s = worker(capacity)
+  while (s.processed < MAX_EVENTS) decreases (2u64 * MAX_EVENTS - s.registered - s.processed) {
+    val result = hostStep(s, host, port, hard, limit)
+    if (result == CLOSED) { return 0u32 }
+    if (result == MISSED) { return 1u32 }
+    if (result != TAKE && result != DISPATCH) { return 2u32 }
   }
   2u32
 }

@@ -41,3 +41,4 @@ done
 "$clever" prove runtime/laws.clvr --verify "$scratch/runtime.json"
 CLEVER="$clever" python3 tests/sync/verify.py
 CLEVER="$clever" python3 bench/run.py --check
+CLEVER="$clever" python3 -B tests/dst/verify.py

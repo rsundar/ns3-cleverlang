@@ -1,0 +1,37 @@
+package dst
+
+law exact_fixture(): fixture() proof by decide
+law generator_bounds(seed: U32):
+  randomCount(seed) > 0u32 && randomCount(seed) <= 32u32
+  proof by bv
+law stable_identity(id: U32, phase: U32):
+  id >= 32u32 || phase >= 3u32 ||
+  (identity(id, phase) / 3u32 == id && identity(id, phase) % 3u32 == phase)
+  proof by bv
+
+fun inverted(): Verdict {
+  var rows = serial(FIXTURE, 0u32)
+  val earlier = rows[2u64]
+  rows[2u64] = rows[3u64]
+  rows[3u64] = earlier
+  validate(FIXTURE, 0u32, rows)
+}
+law first_mismatch(): inverted() == Verdict(ORDER, 2u64, 1u64, 4u64) proof by decide
+
+// Each profile index is reversible. The two base-27 digits each encode
+// three ternary delays. Verify the actual decoder, including field order.
+fun gridComplete(): Bool {
+  for (seed in 0u32 until 729u32) {
+    var value = 0u64
+    for (i in 0u32 until 2u32) {
+      val p = packet(GRID, seed, i)
+      if (p.start > 2u64 || p.flight > 2u64 || p.service > 2u64 || p.dest != 0u32) { return false }
+      val code = p.start + p.flight * 3u64 + p.service * 9u64
+      value = value + code * (if (i == 0u32) { 1u64 } else { 27u64 })
+    }
+    if (value != seed.toU64() || dstCount(GRID, seed) != 2u32) { return false }
+  }
+  true
+}
+
+law grid_coverage(): gridComplete() proof by decide

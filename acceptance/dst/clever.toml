@@ -1,0 +1,5 @@
+[package]
+name = "dst"
+
+[deps]
+ns3events = { path = "../reference" }

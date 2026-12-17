@@ -112,3 +112,15 @@ A second diagnostic pass compared intermediate builds over five paired streams. 
 The last two rows suggest that prefetch alone made little difference. After optimization, 12,368 of 41,378 instruction samples at one million pending fell in `ns3_wait_next`, which checks the mailbox, decides admission and commits dispatch. This workload uses no competing publisher, so those samples cannot be attributed to lock contention. The compiler inlined the new heap removal into the driver, which prevents a direct comparison by function name.
 
 In the isolated runs, the one-million-pending gap between the port and core shrank from 165.07 ms to 50.07 ms per million replacements. The native path still pays for the submission and dispatch decisions, callback bindings, indirect calls and payload ownership. These timings exercise owner-local submissions. They do not characterize contention from external publishers.
+
+### Phase 2 worker refactor
+
+The [Phase 2 samples](ns3-phase2.json) use the same pinned upstream revision, cases and five paired streams as the [previous run](ns3-results.json). All 150 callback counts, final ticks and order digests matched. This measures the production pthread port. The Python verifier and virtual clocks are absent from the timed process.
+
+| Pending | Previous port ms | Phase 2 port ms | Phase 2 peak MiB | ns-3 Map ms | ns-3 reverse Calendar ms |
+|---|---:|---:|---:|---:|---:|
+| 1,000 | 89.98 | 89.99 | 2.41 | 168.13 | 96.87 |
+| 100,000 | 112.19 | 112.45 | 10.05 | 245.91 | 123.56 |
+| 1,000,000 | 180.13 | 180.94 | 64.97 | 322.25 | 188.93 |
+
+Median loop times for one million replacements differed by less than 0.5% from the previous port measurements at each population. These separate measurements cannot distinguish a small change from host variability.

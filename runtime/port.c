@@ -43,13 +43,20 @@ static void checked(int error) {
     if (error) abort();
 }
 
-static uint64_t monotonic_ns(void) {
+static inline uint64_t monotonic_ns(void) {
     struct timespec ts;
     checked(clock_gettime(CLOCK_MONOTONIC, &ts));
     return (uint64_t)ts.tv_sec * NS_PER_SEC + (uint64_t)ts.tv_nsec;
 }
 
-// Tests may inject a clock or a barrier at the last observation before wait.
+// The virtual host also runs publishers on the owner thread and yields
+// blocked decisions to its controller. These hooks vanish in production.
+#ifndef PORT_IS_OWNER
+#define PORT_IS_OWNER(p) pthread_equal(pthread_self(), (p)->owner)
+#endif
+#ifndef PORT_YIELD
+#define PORT_YIELD false
+#endif
 #ifndef PORT_CLOCK
 #define PORT_CLOCK() monotonic_ns()
 #endif
@@ -116,8 +123,12 @@ static uint32_t bind_action(ns3_port *p, ns3_request request) {
 bool ns3_submit(ns3_port *p, ns3_request request) {
     if (!request.invoke) return false;
     checked(pthread_mutex_lock(&p->mutex));
-    bool local = p->running && pthread_equal(pthread_self(), p->owner);
+    bool local = p->running && PORT_IS_OWNER(p);
     while (!local && p->mailbox.invoke && !p->closed) {
+        if (PORT_YIELD) {
+            checked(pthread_mutex_unlock(&p->mutex));
+            return false;
+        }
         PORT_HOOK(p, SENDER_WAIT);
         checked(pthread_cond_wait(&p->writable, &p->mutex));
     }
@@ -228,6 +239,7 @@ uint32_t ns3_wait_next(uint64_t id, uint64_t head, uint32_t head_index,
             p->now = head;
             break;
         }
+        if (PORT_YIELD) break;
         PORT_HOOK(p, OWNER_WAIT);
         if (choice == TIMED) wait_until(p, head);
         else checked(pthread_cond_wait(&p->readable, &p->mutex));

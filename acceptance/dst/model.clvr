@@ -1,0 +1,216 @@
+package dst
+import ns3events.*
+
+// v1. Inputs are addressed by (profile, seed, packet). There is no shared
+// random cursor for a host scheduler or a fault injector to perturb.
+const FIXTURE: U32 = 0u32
+const GRID: U32 = 1u32
+const RANDOM: U32 = 2u32
+const ABSENT: U64 = 0xffffffffffffffffu64
+const SEND: U32 = 0u32
+const ARRIVE: U32 = 1u32
+const DEPART: U32 = 2u32
+
+fun mix(x: U32): U32 {
+  var v = (x ^ (x >> 16u32)) *% 0x7feb352du32
+  v = (v ^ (v >> 15u32)) *% 0x846ca68bu32
+  v ^ (v >> 16u32)
+}
+
+fun randomCount(seed: U32): U32 = 1u32 +% mix(seed) % 32u32
+fun identity(id: U32, phase: U32): U32 = id *% 3u32 +% phase
+fun lowPacket(seed: U32): U32 = seed % 27u32
+fun highPacket(seed: U32): U32 = seed / 27u32
+
+fun dstCount(profile: U32, seed: U32): U32 {
+  if (profile == FIXTURE) { return if (seed == 0u32) { 2u32 } else { 0u32 } }
+  if (profile == GRID) { return if (seed < 729u32) { 2u32 } else { 0u32 } }
+  if (profile == RANDOM) { return randomCount(seed) }
+  0u32
+}
+
+data Packet(val start: U64, val flight: U64, val service: U64, val dest: U32, val payload: U32)
+fun packet(profile: U32, seed: U32, id: U32): Packet {
+  if (profile == FIXTURE) {
+    if (id == 0u32) { return Packet(2u64, 8u64, 0u64, 0u32, 1u32) }
+    return Packet(5u64, 5u64, 0u64, 0u32, 2u32)
+  }
+  if (profile == GRID) {
+    val n = if (id == 0u32) { lowPacket(seed).toU64() } else { highPacket(seed).toU64() }
+    return Packet(n % 3u64, n / 3u64 % 3u64, n / 9u64, 0u32, id +% 1u32)
+  }
+  val r = mix(seed +% (id +% 1u32) *% 0x9e3779b9u32)
+  Packet((r % 16u32).toU64(), ((r >> 4u32) % 8u32).toU64(),
+         ((r >> 7u32) % 4u32).toU64(), (r >> 9u32) % 3u32, mix(r ^ 0xa7e33a5bu32))
+}
+
+// Label is the stable logical event identity. Rank is its registration
+// position. Occupants are packet id + 1, with zero denoting an empty queue.
+// An emitted child has label + 1, the same payload and the packet's destination.
+data Row(val tick: U64, val label: U32, val rank: U32, val context: U32,
+         val payload: U32, val prior: U32, val after: U32, val child: U64)
+
+fun serial(profile: U32, seed: U32): Buf<Row> {
+  var s = simulation()
+  var rows = Buf<Row>()
+  var slots = Buf<U32>()
+  for (q in 0u32 until 3u32) { slots.push(0u32) }
+  for (i in 0u32 until dstCount(profile, seed)) {
+    val input = packet(profile, seed, i)
+    scheduleWithContext(s, 3u32 + i, input.start, identity(i, SEND))
+  }
+  run(s) { sim, handle, label ->
+    val id = label / 3u32
+    val phase = label % 3u32
+    val input = packet(profile, seed, id)
+    val q = input.dest.toU64()
+    val prior = slots[q]
+    var child = ABSENT
+    if (phase == SEND) {
+      child = sim.now + input.flight
+      scheduleWithContext(sim, input.dest, input.flight, identity(id, ARRIVE))
+    } else if (phase == ARRIVE && prior == 0u32) {
+      slots[q] = id + 1u32
+      child = sim.now + input.service
+      scheduleWithContext(sim, input.dest, input.service, identity(id, DEPART))
+    } else if (phase == DEPART) { slots[q] = 0u32 }
+    rows.push(Row(sim.now, label, handle.uid - FIRST_UID, sim.context, input.payload,
+                  prior, slots[q], child))
+  }
+  rows
+}
+
+// Independent checker. Rebuild the outstanding obligations from the input
+// and validated prefix. Never consult engine storage, precedes or the next
+// observed callback to decide what should execute. Equal ticks retain the
+// original append order. Invalid labels are compared before any indexing.
+data Due(val tick: U64, val label: U32, val context: U32)
+const OK: U32 = 0u32
+const INPUT: U32 = 1u32
+const EXTRA: U32 = 2u32
+const ORDER: U32 = 3u32
+const CLOCK: U32 = 4u32
+const CONTENT: U32 = 5u32
+const OCCUPANCY: U32 = 6u32
+const EMISSION: U32 = 7u32
+const INCOMPLETE: U32 = 8u32
+data Verdict(val reason: U32, val index: U64, val expected: U64, val actual: U64)
+
+fun validate(profile: U32, seed: U32, rows: &Buf<Row>): Verdict {
+  val count = dstCount(profile, seed)
+  if (count == 0u32) { return Verdict(INPUT, 0u64, 0u64, profile.toU64()) }
+  var due = Buf<Due>()
+  var occupied = Buf<U32>()
+  for (q in 0u32 until 3u32) { occupied.push(0u32) }
+  for (i in 0u32 until count) {
+    due.push(Due(packet(profile, seed, i).start, i * 3u32, i + 3u32))
+  }
+  for (i in 0u64 until rows.len) {
+    val r = rows[i]
+    var best = ABSENT
+    var rank = 0u64
+    for (j in 0u64 until due.len) {
+      if (due[j].tick < best) { best = due[j].tick; rank = j }
+    }
+    if (best == ABSENT) { return Verdict(EXTRA, i, ABSENT, r.label.toU64()) }
+    val head = due[rank]
+    if (head.label != r.label) { return Verdict(ORDER, i, head.label.toU64(), r.label.toU64()) }
+    if (rank != r.rank.toU64()) { return Verdict(ORDER, i, rank, r.rank.toU64()) }
+    if (best != r.tick) { return Verdict(CLOCK, i, best, r.tick) }
+    if (head.context != r.context) {
+      return Verdict(CONTENT, i, head.context.toU64(), r.context.toU64())
+    }
+    val id = head.label / 3u32
+    val p = packet(profile, seed, id)
+    if (p.payload != r.payload) { return Verdict(CONTENT, i, p.payload.toU64(), r.payload.toU64()) }
+    val q = p.dest.toU64()
+    val owner = occupied[q]
+    if (owner != r.prior) { return Verdict(OCCUPANCY, i, owner.toU64(), r.prior.toU64()) }
+    due[rank] = Due(ABSENT, head.label, head.context)
+    var target = ABSENT
+    if (head.label == id * 3u32) { target = p.start + p.flight }
+    else if (head.label == id * 3u32 + 2u32) {
+      if (owner != id + 1u32) { return Verdict(OCCUPANCY, i, id.toU64() + 1u64, owner.toU64()) }
+      occupied[q] = 0u32
+    } else if (owner == 0u32) {
+      target = p.start + p.flight + p.service
+      occupied[q] = id + 1u32
+    }
+    if (r.after != occupied[q]) { return Verdict(OCCUPANCY, i, occupied[q].toU64(), r.after.toU64()) }
+    if (r.child != target) { return Verdict(EMISSION, i, target, r.child) }
+    if (target != ABSENT) { due.push(Due(target, head.label + 1u32, p.dest)) }
+  }
+  if (rows.len != due.len) { return Verdict(INCOMPLETE, rows.len, due.len, rows.len) }
+  for (q in 0u64 until occupied.len) {
+    if (occupied[q] != 0u32) { return Verdict(INCOMPLETE, rows.len, 0u64, occupied[q].toU64()) }
+  }
+  Verdict(OK, rows.len, 0u64, 0u64)
+}
+
+fun fixture(): Bool {
+  val rows = serial(FIXTURE, 0u32)
+  rows.len == 5u64 &&
+  rows[0u64] == Row(2u64, 0u32, 0u32, 3u32, 1u32, 0u32, 0u32, 10u64) &&
+  rows[1u64] == Row(5u64, 3u32, 1u32, 4u32, 2u32, 0u32, 0u32, 10u64) &&
+  rows[2u64] == Row(10u64, 1u32, 2u32, 0u32, 1u32, 0u32, 1u32, 10u64) &&
+  rows[3u64] == Row(10u64, 4u32, 3u32, 0u32, 2u32, 1u32, 1u32, ABSENT) &&
+  rows[4u64] == Row(10u64, 2u32, 4u32, 0u32, 1u32, 1u32, 0u32, ABSENT) &&
+  validate(FIXTURE, 0u32, rows).reason == OK
+}
+
+test "X wins, Y drops and the zero-delay departure follows both arrivals" {
+  check(fixture())
+}
+
+// For the single-destination corpus also require refinement of the finite
+// graph. Deliver both descriptors up front and project away the root sends.
+// The graph derives the tied departure rule directly from root timestamps.
+fun refines(profile: U32, seed: U32, rows: &Buf<Row>): Bool {
+  val x = packet(profile, seed, 0u32)
+  val y = packet(profile, seed, 1u32)
+  val t = timing(x.start + x.flight, y.start + y.flight, x.service, y.service, x.start, y.start)
+  var state = Pair(READY, READY)
+  for (i in 0u64 until rows.len) {
+    val r = rows[i]
+    val phase = r.label % 3u32
+    if (phase != SEND) {
+      val which = r.label / 3u32
+      val action = if (phase == ARRIVE) { 3u32 + which } else { 5u32 + which }
+      val e = nextState(t, state, action, Bug.Clean)
+      if (!e.enabled || !invariant(t, e.state)) { return false }
+      state = e.state
+      val slot = if (state.x == BUSY) { 1u32 } else if (state.y == BUSY) { 2u32 } else { 0u32 }
+      if (r.after != slot) { return false }
+    }
+  }
+  terminal(state)
+}
+
+test "a root emitted after a service registration loses an exact departure tie" {
+  // X sends and arrives at zero, completing at one. Y sends and arrives at one.
+  val rows = serial(GRID, 36u32)
+  check(rows.len == 6u64 && rows[3u64].label == 2u32 && rows[4u64].label == 4u32)
+  check(refines(GRID, 36u32, rows))
+}
+
+test "inversion, missing tail, extra callback and invalid input are distinguished" {
+  var rows = serial(FIXTURE, 0u32)
+  val good = rows[2u64]
+  rows[2u64] = rows[3u64]
+  check(validate(FIXTURE, 0u32, rows) == Verdict(ORDER, 2u64, 1u64, 4u64))
+  rows[2u64] = good
+  rows.push(good)
+  check(validate(FIXTURE, 0u32, rows).reason == EXTRA)
+  rows.truncate(4u64)
+  check(validate(FIXTURE, 0u32, rows).reason == INCOMPLETE)
+  check(validate(GRID, 729u32, rows).reason == INPUT)
+}
+
+test "seeded rows replay exactly and generated ids stay in range" {
+  for (seed in 0u32 until 4u32) {
+    val a = serial(RANDOM, seed)
+    val b = serial(RANDOM, seed)
+    check(a.len == b.len && validate(RANDOM, seed, a).reason == OK)
+    for (i in 0u64 until a.len) { check(a[i] == b[i]) }
+  }
+}

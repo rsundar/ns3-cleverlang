@@ -1,0 +1,222 @@
+package dst
+
+// Finite projection after erasing the two root sends to one destination.
+// WIRE includes a scheduled root whose child is not yet emitted. Two timing
+// comparisons affect any enabled action. Removing tick magnitudes leaves four
+// graphs. Neither network delivery nor waiting changes simulated time.
+data Timing(val xFirst: Bool, val overlap: Bool)
+// A tied departure is younger than the other arrival only if its root
+// had fired by the winning arrival. Roots precede all children on ties.
+fun overlaps(a: U64, b: U64, service: U64, otherRoot: U64): Bool =
+  b -% a < service || (b -% a == service && otherRoot <= a)
+
+fun timing(x: U64, y: U64, sx: U64, sy: U64, rx: U64, ry: U64): Timing {
+  val first = x < y || (x == y && rx <= ry)
+  Timing(first, if (first) { overlaps(x, y, sx, ry) } else { overlaps(y, x, sy, rx) })
+}
+
+const WIRE: U32 = 0u32
+const READY: U32 = 1u32
+const BUSY: U32 = 2u32
+const LOST: U32 = 3u32
+const DONE: U32 = 4u32
+data Pair(val x: U32, val y: U32)
+fun flipped(p: Pair): Pair = Pair(p.y, p.x)
+fun init(): Pair = Pair(WIRE, WIRE)
+fun terminal(p: Pair): Bool = p.x >= LOST && p.y >= LOST
+fun indexOf(p: Pair): U64 = p.x.toU64() * 5u64 + p.y.toU64()
+fun stateAt(k: U64): Pair = Pair((k / 5u64).truncU32(), (k % 5u64).truncU32())
+
+// Independent set of legal prefixes expressed in chronological order.
+// Before the first arrival either packet can be anywhere on its way in.
+// A drop is permanent. A departure cannot race past an earlier pending arrival.
+fun invariant(t: Timing, p: Pair): Bool {
+  val s = if (t.xFirst) { p } else { flipped(p) }
+  if (s.x <= READY) { return s.y <= READY }
+  if (s.x == BUSY) { return s.y <= READY || (t.overlap && s.y == LOST) }
+  s.x == DONE && (if (t.overlap) { s.y == LOST } else { s.y <= BUSY || s.y == DONE })
+}
+
+enum Bug { Clean, Bypass, Overwrite, Block, Spin, Vanish, EarlyRelease }
+// 1 and 2 deliver X and Y. 3 and 4 process an arrival. 5 and 6
+// finish service. Explicit enabled bits distinguish a self-loop from no edge.
+data Edge(val enabled: Bool, val state: Pair)
+fun localStep(p: Pair, first: Bool, overlap: Bool, op: U32, bug: Bug): Edge {
+  if (op == 1u32 && p.x == WIRE && bug != Bug.Block) {
+    if (bug == Bug.Spin) { return Edge(true, p) }
+    return Edge(true, Pair(if (bug == Bug.Vanish) { DONE } else { READY }, p.y))
+  }
+  if (op == 2u32 && p.x == READY &&
+      (first || p.y == DONE || (p.y == BUSY && overlap) || bug == Bug.Bypass)) {
+    val drop = p.y == BUSY && bug != Bug.Overwrite
+    return Edge(true, Pair(if (drop) { LOST } else { BUSY }, p.y))
+  }
+  if (op == 3u32 && p.x == BUSY && (!first || !overlap || p.y == LOST || bug == Bug.EarlyRelease)) {
+    return Edge(true, Pair(DONE, p.y))
+  }
+  Edge(false, p)
+}
+
+fun nextState(t: Timing, p: Pair, action: U32, bug: Bug): Edge {
+  val op = (action + 1u32) / 2u32
+  if (action % 2u32 == 1u32) { return localStep(p, t.xFirst, t.overlap, op, bug) }
+  val e = localStep(flipped(p), !t.xFirst, t.overlap, op, bug)
+  Edge(e.enabled, flipped(e.state))
+}
+
+const PASS: U32 = 0u32
+const UNSAFE: U32 = 1u32
+const STUCK: U32 = 2u32
+const NO_PROGRESS: U32 = 3u32
+const COVERAGE: U32 = 4u32
+const CUTOFF: U32 = 5u32
+data Path(val state: Pair, val trace: U32)
+data Report(val states: U64, val edges: U64, val terminals: U64, val failure: U32, val trace: U32)
+
+// The independent specification permits one lifecycle change at a time.
+// Compare every enabled and disabled action, even when its target was seen.
+fun allowed(t: Timing, p: Pair, action: U32, e: Edge): Bool {
+  val x = action % 2u32 == 1u32
+  val old = if (x) { p.x } else { p.y }
+  val peer = if (x) { p.y } else { p.x }
+  val operation = (action - 1u32) / 2u32
+  val value = if (old == WIRE) { READY }
+              else if (old == BUSY) { DONE }
+              else if (peer == BUSY) { LOST } else { BUSY }
+  val target = if (x) { Pair(value, peer) } else { Pair(peer, value) }
+  val legal = operation == old && invariant(t, target)
+  e.enabled == legal && (!legal || e.state == target)
+}
+
+// Init / Next breadth-first exploration. The full product occupies 25 entries
+// in a byte table. Each legal edge advances exactly one lifecycle, so a
+// path has at most six actions. A decimal witness is lossless at this bound.
+fun explore(t: Timing, bug: Bug, limit: U64): Report {
+  var fifo = Buf<Path>()
+  var seen = Bytes()
+  seen.resize(25u64, 0u8)
+  if (limit == 0u64) { return Report(0u64, 0u64, 0u64, CUTOFF, 0u32) }
+  fifo.push(Path(init(), 0u32))
+  seen[indexOf(init())] = 1u8
+  var cursor = 0u64
+  var edges = 0u64
+  var ends = 0u64
+  while (cursor < fifo.len) decreases (26u64 - cursor) {
+    val node = fifo[cursor]
+    val p = node.state
+    if (!invariant(t, p)) { return Report(fifo.len, edges, ends, UNSAFE, node.trace) }
+    var enabled = false
+    var missing = 0u32
+    for (action in 1u32 until 7u32) {
+      val e = nextState(t, p, action, bug)
+      val valid = allowed(t, p, action, e)
+      if (!e.enabled && !valid && missing == 0u32) { missing = action }
+      if (e.enabled) {
+        enabled = true
+        edges = edges + 1u64
+        val q = e.state
+        val trace = node.trace * 10u32 + action
+        if (q.x > DONE || q.y > DONE || !invariant(t, q) || terminal(p)) {
+          return Report(fifo.len, edges, ends, UNSAFE, trace)
+        }
+        if (q.x + q.y <= p.x + p.y) { return Report(fifo.len, edges, ends, NO_PROGRESS, trace) }
+        if (!valid) { return Report(fifo.len, edges, ends, UNSAFE, trace) }
+        val k = indexOf(q)
+        if (seen[k] == 0u8) {
+          if (fifo.len >= limit) { return Report(fifo.len, edges, ends, CUTOFF, trace) }
+          seen[k] = 1u8
+          fifo.push(Path(q, trace))
+        }
+      }
+    }
+    if (!enabled) {
+      if (!terminal(p)) { return Report(fifo.len, edges, ends, STUCK, node.trace) }
+      ends = ends + 1u64
+    }
+    if (missing != 0u32) {
+      return Report(fifo.len, edges, ends, UNSAFE, node.trace * 10u32 + missing)
+    }
+    cursor = cursor + 1u64
+  }
+  for (k in 0u64 until 25u64) {
+    val p = stateAt(k)
+    if (indexOf(p) != k || invariant(t, p) != (seen[k] != 0u8)) {
+      return Report(fifo.len, edges, ends, COVERAGE, k.truncU32())
+    }
+  }
+  Report(fifo.len, edges, ends, PASS, 0u32)
+}
+
+fun graph(n: U32): Report = explore(Timing(n < 2u32, n % 2u32 == 0u32), Bug.Clean, 25u64)
+
+fun complete(): Bool {
+  val collision = Report(8u64, 9u64, 1u64, PASS, 0u32)
+  val separate = Report(10u64, 12u64, 1u64, PASS, 0u32)
+  graph(0u32) == collision && graph(1u32) == separate &&
+  graph(2u32) == collision && graph(3u32) == separate
+}
+
+law full_graph(): complete() proof by decide
+law interval_order(a: U64, b: U64, service: U64, root: U64):
+  a > b || overlaps(a, b, service, root) ==
+    (b.toU128() < a.toU128() +% service.toU128() ||
+    (b.toU128() == a.toU128() +% service.toU128() && root <= a))
+  proof by bv
+
+test "complete legal product and all enabled actions for both possible winners" {
+  check(complete())
+}
+test "shortest failures distinguish safety, deadlock, stuttering and cutoff" {
+  val tie = timing(10u64, 10u64, 0u64, 0u64, 2u64, 5u64)
+  check(explore(tie, Bug.Bypass, 25u64).trace == 24u32)
+  check(explore(tie, Bug.Overwrite, 25u64).trace == 1234u32)
+  check(explore(tie, Bug.EarlyRelease, 25u64).trace == 135u32)
+  check(explore(tie, Bug.Block, 25u64).failure == STUCK)
+  check(explore(tie, Bug.Spin, 25u64).failure == NO_PROGRESS)
+  check(explore(tie, Bug.Vanish, 25u64).failure == UNSAFE)
+  check(explore(tie, Bug.Clean, 4u64).failure == CUTOFF)
+}
+
+// Replay only enabled choices, fail closed on malformed or truncated paths.
+// A nonterminal prefix is valid evidence of a stall only with no successor.
+const DISABLED: U32 = 6u32
+const PREFIX: U32 = 7u32
+fun replay(t: Timing, bug: Bug, trace: U32): U32 {
+  var p = init()
+  var divisor = 100000u32
+  var remaining = trace
+  while (divisor > 0u32) decreases (divisor) {
+    val action = remaining / divisor
+    remaining = remaining % divisor
+    if (action != 0u32 || trace >= divisor) {
+      if (action == 0u32 || action > 6u32) { return DISABLED }
+      val e = nextState(t, p, action, bug)
+      if (!e.enabled) { return DISABLED }
+      if (!invariant(t, e.state)) { return UNSAFE }
+      if (e.state.x + e.state.y <= p.x + p.y) { return NO_PROGRESS }
+      if (!allowed(t, p, action, e)) { return UNSAFE }
+      p = e.state
+    }
+    divisor = divisor / 10u32
+  }
+  if (terminal(p)) { return PASS }
+  for (action in 1u32 until 7u32) {
+    if (nextState(t, p, action, bug).enabled) { return PREFIX }
+  }
+  STUCK
+}
+
+fun witnesses(): Bool {
+  val t = Timing(true, true)
+  replay(t, Bug.Clean, 21345u32) == PASS &&
+  replay(t, Bug.Clean, 24u32) == DISABLED &&
+  replay(t, Bug.Clean, 12u32) == PREFIX &&
+  replay(t, Bug.Clean, 103u32) == DISABLED &&
+  replay(t, Bug.Bypass, explore(t, Bug.Bypass, 25u64).trace) == UNSAFE &&
+  replay(t, Bug.Overwrite, explore(t, Bug.Overwrite, 25u64).trace) == UNSAFE &&
+  replay(t, Bug.EarlyRelease, explore(t, Bug.EarlyRelease, 25u64).trace) == UNSAFE &&
+  replay(t, Bug.Spin, explore(t, Bug.Spin, 25u64).trace) == NO_PROGRESS &&
+  replay(t, Bug.Block, explore(t, Bug.Block, 25u64).trace) == STUCK &&
+  replay(t, Bug.Vanish, explore(t, Bug.Vanish, 25u64).trace) == UNSAFE
+}
+law replay_counterexamples(): witnesses() proof by decide

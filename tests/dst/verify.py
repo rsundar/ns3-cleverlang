@@ -1,0 +1,122 @@
+"""Verify the serial models, production worker steps and GIL-independent virtual clocks."""
+import argparse
+import itertools
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+CLEVER = os.environ.get("CLEVER") or shutil.which("clever") or str(Path.home() / ".clever/bin/clever")
+PROFILES = ("fixture", "grid", "random")
+FIXTURE = b"0 0\n"
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, cwd=ROOT, check=True, **kwargs)
+
+
+def prove(tmp):
+    for path in ("acceptance/dst/model", "tests/dst/model", "acceptance/dst/graph",
+                 "acceptance/dst/laws"):
+        run(CLEVER, "test", path + ".clvr")
+    native = run(CLEVER, "run", "acceptance/dst/graph.clvr", "complete", "--target", "c",
+                 capture_output=True, text=True)
+    if native.stdout.strip() != "true":
+        raise RuntimeError("Native graph traversal failed")
+    for name in ("graph", "laws"):
+        source = f"acceptance/dst/{name}.clvr"
+        manifest = tmp / (name + ".json")
+        run(CLEVER, "prove", source, "-o", manifest)
+        run(CLEVER, "prove", source, "--verify", manifest)
+
+
+def build(tmp):
+    run("runtime/build.sh", tmp, env=dict(os.environ, CLEVER=CLEVER))
+    obj = tmp / "adapter.o"
+    run("clang", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+        "-c", "tests/dst/native.c", "-o", obj)
+    for suite in ("acceptance", "tests"):
+        source = tmp / (suite + ".c")
+        run(CLEVER, "c", suite + "/dst/bridge.clvr", "--caps=host", "-o", source)
+        run("clang", "-O2", "-pthread", obj, source, tmp / "libns3events.a", "-o", tmp / suite)
+
+
+def compare(binary, mode, corpus, reference=None):
+    rows = run(binary, mode, input=corpus, stdout=subprocess.PIPE, timeout=60).stdout
+    if rows.count(b"profile=") != corpus.count(b"\n"):
+        raise RuntimeError("Incomplete corpus")
+    if reference is not None and rows != reference:
+        case = b"start"
+        for i, (left, right) in enumerate(itertools.zip_longest(reference.splitlines(), rows.splitlines())):
+            if left and left.startswith(b"profile="):
+                case = left
+            if left != right:
+                raise RuntimeError(f"{binary.name}/{mode} {case.decode()} line {i}: {left!r} != {right!r}")
+    return rows
+
+
+def negative_controls(binary):
+    # Reason and first bad index must agree. A crash never counts as rejection.
+    expected = {"delay": (3, 2), "swap": (3, 2), "truncate": (8, 4), "duplicate": (2, 5)}
+    for i, code in enumerate([4, 3, 3, 5, 5, 6, 6, 7]):
+        expected[str(i)] = (code, 2)
+    for mutation, (code, index) in expected.items():
+        result = subprocess.run([binary, "native", mutation], input=FIXTURE, cwd=ROOT,
+                                capture_output=True, timeout=10)
+        if result.returncode != 1 or f"reason={code} index={index} ".encode() not in result.stderr:
+            raise RuntimeError(f"Undetected or misclassified {mutation}: {result!r}")
+    print(f"Rejected {len(expected)} native mutations at the expected transition")
+
+
+def verify(tmp, replay, steps=False, scenario=None):
+    from step.check import check_steps
+    if scenario:
+        check_steps(tmp, CLEVER, ROOT, scenario)
+        return
+    if replay:
+        profile, seed = replay
+        if profile not in PROFILES or not 0 <= int(seed) < (1, 729, 2**32)[PROFILES.index(profile)]:
+            raise ValueError("Expected fixture 0, grid 0..728 or random 0..4294967295")
+        corpus = f"{PROFILES.index(profile)} {int(seed)}\n".encode()
+    else:
+        if not steps:
+            prove(tmp)
+        corpus = FIXTURE + b"".join(f"1 {i}\n".encode() for i in range(729))
+        corpus += b"".join(f"2 {i}\n".encode() for i in [*range(1024), 2**31, 2**32 - 1])
+    build(tmp)
+    reference = compare(tmp / "acceptance", "serial", corpus)
+    check_steps(tmp, CLEVER, ROOT, corpus=corpus, reference=reference, compare=compare,
+                replay=bool(replay))
+    if steps:
+        return
+    for binary, mode in (("acceptance", "serial"), ("tests", "serial"), ("tests", "native")):
+        for _ in range(1 if binary == "acceptance" else 2):
+            compare(tmp / binary, mode, corpus, reference)
+    cases = corpus.count(b"\n")
+    records = reference.count(b"\n") - cases
+    print(f"DST: {cases} workload(s), {records} exact callback records "
+          "matched in two processes each for reference, core and pthread port")
+    if replay:
+        print("tick label rank context payload prior after child")
+        print(reference.decode(), end="")
+        return
+    negative_controls(tmp / "tests")
+    generated = tmp / "driver.c"
+    run(CLEVER, "c", "runtime/driver.clvr", "--caps=host", "-o", generated)
+    run("clang", "-O1", "-pthread", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+        "tests/dst/native.c", tmp / "tests.c", "runtime/port.c", generated, "-o", tmp / "asan")
+    compare(tmp / "asan", "native", corpus, reference)
+    print("DST: instrumented native runtime matched the same corpus under ASan and UBSan")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--steps", action="store_true", help="run the Phase 2 baseline and corpus")
+    actions.add_argument("--scenario", help="show a named virtual host trace")
+    actions.add_argument("--replay", nargs=2, metavar=("PROFILE", "SEED"))
+    with tempfile.TemporaryDirectory(prefix="ns3-dst-") as path:
+        args = parser.parse_args()
+        verify(Path(path), args.replay, args.steps, args.scenario)

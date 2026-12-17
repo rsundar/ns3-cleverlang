@@ -1,0 +1,36 @@
+package steptest
+
+import ns3events.*
+import eventruntime.*
+
+@limits(heap = 2048 MiB)
+
+// A controller can publish, move virtual time or change control state before
+// each poll. It never chooses which pending event the worker will dispatch.
+data Silent(val unused: Bool)
+fun Silent.prepare(&mut this, port: U64) {}
+fun Silent.observe(&mut this, port: U64, choice: U32, now: U64, registered: U64,
+                   processed: U64, admitted: Bool, next: U64, uid: U32) {}
+
+cap class Controller models Silent {
+  extern fun prepare(&mut this, port: U64) = "dst_prepare"
+  extern fun observe(&mut this, port: U64, choice: U32, now: U64, registered: U64,
+                     processed: U64, admitted: Bool, next: U64, uid: U32) = "dst_observe"
+}
+
+// Test-only loop. A bounded poll budget also covers non-progressing steps.
+export fun dstDrive(host: &mut Driver, ctl: &mut Controller, port: U64, hard: Bool,
+                    limit: U64, capacity: U32): U32 {
+  var state = worker(capacity)
+  for (i in 0u32 until 4096u32) {
+    ctl.prepare(port)
+    val choice = hostStep(state, host, port, hard, limit)
+    val next = peekWorker(state)
+    ctl.observe(port, choice, state.now, state.registered, state.processed,
+                state.admitted, next.tick, next.uid)
+    if (choice == CLOSED) { return 0u32 }
+    if (choice == MISSED) { return 1u32 }
+    if (choice == EXHAUSTED) { return 2u32 }
+  }
+  3u32
+}

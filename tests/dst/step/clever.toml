@@ -1,0 +1,6 @@
+[package]
+name = "steptest"
+
+[deps]
+ns3events = { path = "../../.." }
+eventruntime = { path = "../../../runtime" }

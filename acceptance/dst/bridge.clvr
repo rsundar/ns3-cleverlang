@@ -1,0 +1,56 @@
+package dst
+
+// The C adapter drives only the public native API. The model, workload and
+// verdict stay in CleverLang. All host data are bounded before consumption.
+data EmptyHarness(val len: U64)
+fun EmptyHarness.input(&mut this, start: U64, flight: U64, service: U64, dest: U32, payload: U32) {}
+fun EmptyHarness.execute(&mut this): U64 = this.len
+fun EmptyHarness.read(&mut this, index: U64, field: U32): U64 = 0u64
+fun EmptyHarness.write(&mut this, tick: U64, label: U32, rank: U32, context: U32, payload: U32,
+                       prior: U32, after: U32, child: U64) {}
+fun EmptyHarness.fail(&mut this, reason: U32, index: U64, expected: U64, actual: U64) {}
+
+cap class Harness models EmptyHarness {
+  extern fun input(&mut this, start: U64, flight: U64, service: U64, dest: U32, payload: U32) = "dst_input"
+  extern fun execute(&mut this): U64 = "dst_execute"
+  extern fun read(&mut this, index: U64, field: U32): U64 = "dst_read"
+  extern fun write(&mut this, tick: U64, label: U32, rank: U32, context: U32, payload: U32,
+                   prior: U32, after: U32, child: U64) = "dst_write"
+  extern fun fail(&mut this, reason: U32, index: U64, expected: U64, actual: U64) = "dst_fail"
+}
+
+export fun dstVerify(host: &mut Harness, profile: U32, seed: U32, native: Bool): Bool {
+  val n = dstCount(profile, seed)
+  if (n == 0u32) { return false }
+  var rows = Buf<Row>()
+  if (native) {
+    for (i in 0u32 until n) {
+      val p = packet(profile, seed, i)
+      host.input(p.start, p.flight, p.service, p.dest, p.payload)
+    }
+    val count = host.execute()
+    if (count > 3u64 * n.toU64()) { return false }
+    for (i in 0u64 until count) {
+      val tick = host.read(i, 0u32)
+      val label = host.read(i, 1u32).truncU32()
+      val rank = host.read(i, 2u32).truncU32()
+      val context = host.read(i, 3u32).truncU32()
+      val payload = host.read(i, 4u32).truncU32()
+      val prior = host.read(i, 5u32).truncU32()
+      val after = host.read(i, 6u32).truncU32()
+      val child = host.read(i, 7u32)
+      rows.push(Row(tick, label, rank, context, payload, prior, after, child))
+    }
+  } else { rows = serial(profile, seed) }
+  val result = validate(profile, seed, rows)
+  if (result.reason != OK) {
+    host.fail(result.reason, result.index, result.expected, result.actual)
+    return false
+  }
+  if (profile != RANDOM && !refines(profile, seed, rows)) { return false }
+  for (i in 0u64 until rows.len) {
+    val r = rows[i]
+    host.write(r.tick, r.label, r.rank, r.context, r.payload, r.prior, r.after, r.child)
+  }
+  true
+}
