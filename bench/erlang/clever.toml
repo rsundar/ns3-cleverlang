@@ -1,0 +1,7 @@
+[package]
+name = "erlangcomparison"
+
+[deps]
+dst = { path = "../../tests/dst" }
+wavetest = { path = "../../tests/dst/waves" }
+ns3events = { path = "../.." }

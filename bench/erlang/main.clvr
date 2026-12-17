@@ -1,0 +1,46 @@
+package erlangcomparison
+import dst.*
+import wavetest.*
+import ns3events.*
+
+// Digit codes in observed destination order: 1/2 accepted, 3/4 dropped,
+// 5/6 departed. Every row also carries its tick. The inputs fit one digit
+// per field except tick 10 in the fixture, so use three digits per record.
+fun traceCode(rows: &Buf<Row>): U64 {
+  var code = 0u64
+  for (i in 0u64 until rows.len) {
+    val row = rows[i]
+    if (row.label % 3u32 != SEND) {
+      val id = row.label / 3u32
+      val base = if (row.label % 3u32 == DEPART) { 5u64 }
+        else if (row.prior == 0u32) { 1u64 } else { 3u64 }
+      code = code * 1000u64 + row.tick * 10u64 + base + id.toU64()
+    }
+  }
+  code
+}
+
+fun main(io: &mut Io) {
+  // Cancel retains the timestamp. Remove physically unlinks the event.
+  var s = simulation()
+  val a = schedule(s,10u64,1u32)
+  val b = schedule(s,20u64,2u32)
+  cancel(s,a)
+  remove(s,b)
+  var invoked = false
+  run(s) { sim, id, label -> invoked = true }
+  if (invoked || s.now != 10u64 || s.processed != 1u64) { return }
+  for (i in 0u32 until 730u32) {
+    val profile = if (i == 0u32) { FIXTURE } else { GRID }
+    val seed = if (i == 0u32) { 0u32 } else { i - 1u32 }
+    val reference = serial(profile,seed)
+    if (validate(profile,seed,reference).reason != OK) { return }
+    for (mapping in 0u64 until 8u64) {
+      for (order in 0u64 until 2u64) {
+        val rows = simulate(profile,seed,2u64,mapping,order == 1u64)
+        if (!agrees(rows,reference) || traceCode(rows) != traceCode(reference)) { return }
+      }
+    }
+    io.out.printU64(traceCode(reference))
+  }
+}

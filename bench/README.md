@@ -1,6 +1,6 @@
 # Event scheduler benchmarks
 
-[Compare with upstream ns-3](#compare-with-upstream-ns-3) or run the local baseline below.
+Compare with [upstream ns-3](#compare-with-upstream-ns-3) or [Erlang simulators](erlang/README.md), or run the local baseline below.
 
 Run from the project root with CleverLang, Python 3 and Clang installed.
 

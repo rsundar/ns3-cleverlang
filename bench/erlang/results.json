@@ -1,0 +1,138 @@
+{
+  "platform": [
+    "Darwin",
+    "arm64"
+  ],
+  "otp": "Erlang/OTP 29 [erts-17.1.3] [source] [64-bit] [smp:1:1] [ds:1:1:10] [async-threads:1]",
+  "emu_flavor": "emu",
+  "clever": "clever 0.2.3 (build cleverlang a48eafac, cleverc 8c7dc9a, 2026-12-07, std sha256:bdfa5f3e8dda90aaf7f13e9cc8389dcbdacb8363f1dd11c4f6ea02c66c6e730a)",
+  "clang": "Apple clang version 21.0.0 (clang-2100.1.1.101)",
+  "nsime": "fc5c164272aa649541bb3895d9f4bea34f45beec",
+  "sim_diasca": "62f7025e93e41e2169e70ea20bf2cf7e205583dc",
+  "fixture": [
+    101104105,
+    102106101105,
+    101104105
+  ],
+  "grid": {
+    "gb_trees": {
+      "differing_traces": 177,
+      "differing_departures": 177,
+      "extra_departure": 117,
+      "fewer_departures": 18,
+      "different_winner": 42,
+      "first_seed": 0
+    },
+    "orddict": {
+      "differing_traces": 0,
+      "differing_departures": 0,
+      "extra_departure": 0,
+      "fewer_departures": 0,
+      "different_winner": 0,
+      "first_seed": null
+    }
+  },
+  "samples_ns": {
+    "shuffled": {
+      "events": 65536,
+      "window": 65536,
+      "count_and_digest": 281478666019150,
+      "engines": {
+        "nsime_gb_trees": {
+          "median": 95755458,
+          "runs": [
+            95755458,
+            97015083,
+            95687667,
+            94798208,
+            97035208
+          ]
+        },
+        "clever_core": {
+          "median": 5981000,
+          "runs": [
+            8580000,
+            6922000,
+            5981000,
+            5425000,
+            5095000
+          ]
+        },
+        "clever_port": {
+          "median": 5406000,
+          "runs": [
+            5617000,
+            5427000,
+            5406000,
+            5289000,
+            5258000
+          ]
+        }
+      }
+    },
+    "ordered": {
+      "events": 65536,
+      "window": 65536,
+      "count_and_digest": 281479137525760,
+      "engines": {
+        "nsime_gb_trees": {
+          "median": 162950875,
+          "runs": [
+            165124292,
+            162421666,
+            162828083,
+            172376084,
+            162950875
+          ]
+        },
+        "clever_core": {
+          "median": 864000,
+          "runs": [
+            864000,
+            855000,
+            863000,
+            864000,
+            867000
+          ]
+        }
+      }
+    },
+    "chain": {
+      "events": 65536,
+      "window": 1,
+      "count_and_digest": 281475066401116,
+      "engines": {
+        "nsime_gb_trees": {
+          "median": 16022917,
+          "runs": [
+            16002667,
+            16022917,
+            15870417,
+            16024500,
+            16153750
+          ]
+        },
+        "clever_core": {
+          "median": 633000,
+          "runs": [
+            630000,
+            633000,
+            634000,
+            630000,
+            634000
+          ]
+        },
+        "clever_port": {
+          "median": 2103000,
+          "runs": [
+            2103000,
+            2083000,
+            2140000,
+            2101000,
+            2118000
+          ]
+        }
+      }
+    }
+  }
+}
