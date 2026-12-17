@@ -1,0 +1,153 @@
+package wavetest
+import waves.*
+import dst.*
+import eventruntime.*
+import ns3events.*
+
+// Each callback can read only its own logical state. A SEND has no queue
+// side effect. The serial trace's diagnostic view of the remote destination
+// during SEND is not an observation a distributed sender may make.
+fun simulate(profile: U32, seed: U32, count: U64, placement: U64, reverse: Bool): Buf<Row> {
+  var direct = directBus()
+  simulateUsing(profile,seed,count,placement,reverse,direct)
+}
+
+fun simulateUsing(profile: U32, seed: U32, count: U64, placement: U64, reverse: Bool,
+                  bus: &mut ActorBus): Buf<Row> {
+  val n = dstCount(profile,seed).toU64()
+  var owners = Buf<U64>()
+  var code = placement
+  for (ctx in 0u64 until n + 3u64) {
+    if (profile == RANDOM) { owners.push((ctx + placement) % count) }
+    else if (ctx == 0u64 || ctx >= 3u64) {
+      owners.push(code % count)
+      code = code / count
+    } else { owners.push(0u64) }
+  }
+  var s = cluster(owners,count,n * 3u64)
+  var slots = Buf<U32>()
+  for (i in 0u64 until 3u64) { slots.push(0u32) }
+  var rows = Buf<Row>()
+  for (i in 0u64 until n) {
+    val id = i.truncU32()
+    val pkt = packet(profile,seed,id)
+    if (!rootEvent(s,Event(pkt.start,id + 3u32,identity(id,SEND),pkt.payload.toU64()))) { return Buf<Row>() }
+  }
+  if (!closeRoots(s)) { return Buf<Row>() }
+  for (round in 0u64 until n * 3u64 + 1u64) {
+    for (i in 0u64 until count) {
+      if (!report(s,i,round)) { return Buf<Row>() }
+    }
+    if (!grantWave(s)) { return Buf<Row>() }
+    if (s.phase == DRAINED) { return rows }
+    for (i in 0u64 until count) {
+      val w = if (reverse) { count - 1u64 - i } else { i }
+      for (j in 0u64 until n * 3u64 + 1u64) {
+        val rank = dispatchEvent(s,w,round)
+        if (rank == NO_RANK) { break }
+        val e = s.ledger[rank]
+        val id = e.label / 3u32
+        val kind = e.label % 3u32
+        val pkt = packet(profile,seed,id)
+        val q = pkt.dest.toU64()
+        val prior = if (kind == SEND) { 0u32 } else { slots[q] }
+        var child = ABSENT
+        if (kind == SEND) { child = ns3Target(s.tick,pkt.flight) }
+        else if (kind == ARRIVE && prior == 0u32) {
+          slots[q] = id + 1u32
+          child = ns3Target(s.tick,pkt.service)
+        } else if (kind == DEPART) {
+          if (prior != id + 1u32) { return Buf<Row>() }
+          slots[q] = 0u32
+        }
+        if (child != ABSENT && !emitChild(s,w,round,rank,Event(child,pkt.dest,e.label + 1u32,e.payload))) {
+          return Buf<Row>()
+        }
+        val after = if (kind == SEND) { 0u32 } else { slots[q] }
+        rows.push(Row(s.tick,e.label,rank.truncU32(),e.context,e.payload.truncU32(),prior,after,child))
+        if (!finishEvent(s,w,round,rank)) { return Buf<Row>() }
+      }
+      if (!sealWave(s,w,round)) { return Buf<Row>() }
+    }
+    if (!exchangeUsing(s,reverse,bus)) { return Buf<Row>() }
+  }
+  Buf<Row>()
+}
+
+// Consume each context's observed history in order. Never sort a destination
+// trace or use a reference row to choose the next callback.
+fun agrees(actual: &Buf<Row>, reference: &Buf<Row>): Bool {
+  if (actual.len != reference.len || actual.len == 0u64) { return false }
+  var cursor = Buf<U64>()
+  for (i in 0u64 until 35u64) { cursor.push(0u64) }
+  for (i in 0u64 until actual.len) {
+    val got = actual[i]
+    val ctx = got.context.toU64()
+    if (ctx >= cursor.len) { return false }
+    var at = cursor[ctx]
+    while (at < reference.len && reference[at].context != got.context) decreases (reference.len - at) {
+      at = at + 1u64
+    }
+    if (at == reference.len) { return false }
+    val want = reference[at]
+    if (want.label % 3u32 == SEND) {
+      if (got != Row(want.tick,want.label,want.rank,want.context,want.payload,0u32,0u32,want.child)) { return false }
+    } else if (got != want) { return false }
+    cursor[ctx] = at + 1u64
+  }
+  true
+}
+
+export fun cases(profile: U32, seed: U32): U64 {
+  val reference = serial(profile,seed)
+  if (validate(profile,seed,reference).reason != OK) { return 0u64 }
+  var total = 0u64
+  var count = 1u64
+  for (level in 0u64 until 4u64) {
+    val limit = if (profile == RANDOM) { 1u64 } else { count * count * count }
+    for (code in 0u64 until limit) {
+      for (order in 0u64 until 2u64) {
+        val actual = simulate(profile,seed,count,code,order == 1u64)
+        if (!agrees(actual,reference)) { return total }
+        total = total + 1u64
+      }
+    }
+    count = count * 2u64
+  }
+  total
+}
+
+export fun campaign(profile: U32): U64 {
+  val limit = if (profile == RANDOM) { 1026u32 } else if (profile == GRID) { 729u32 } else { 1u32 }
+  var total = 0u64
+  for (i in 0u32 until limit) {
+    val seed = if (i == 1024u32) { 2147483648u32 } else if (i == 1025u32) { 4294967295u32 } else { i }
+    val runs = cases(profile,seed)
+    if (runs != (if (profile == RANDOM) { 8u64 } else { 1170u64 })) { return i.toU64() }
+    total = total + runs
+  }
+  total
+}
+
+// The actor integration runs each workload at all four worker counts. The
+// larger direct matrix covers every small placement without actor overhead.
+export fun actorCampaign(): U64 {
+  var total = 0u64
+  for (profile in 0u32 until 3u32) {
+    val limit = if (profile == RANDOM) { 1026u32 } else if (profile == GRID) { 729u32 } else { 1u32 }
+    for (i in 0u32 until limit) {
+      val seed = if (i == 1024u32) { 2147483648u32 } else if (i == 1025u32) { 4294967295u32 } else { i }
+      val reference = serial(profile,seed)
+      var count = 1u64
+      for (level in 0u64 until 4u64) {
+        var bus = actorBus(count,1u64)
+        val placement = if (count == 1u64) { 0u64 } else { count + (2u64 % count) * count * count }
+        val rows = simulateUsing(profile,seed,count,placement,i % 2u32 == 0u32,bus)
+        if (!agrees(rows,reference)) { return total }
+        total = total + 1u64
+        count = count * 2u64
+      }
+    }
+  }
+  total
+}

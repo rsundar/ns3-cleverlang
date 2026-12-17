@@ -1,0 +1,60 @@
+package waves
+import actors.*
+
+// Dedicated virtual actor endpoints. The host owns both nodes, and pumps
+// one complete envelope per delivery action. A frame carries one word and
+// its position. A partial transfer failure aborts this host session.
+data ActorBus(val peers: Buf<Node>, val endpoints: Buf<U64>, val direct: Bool)
+fun directBus(): ActorBus = ActorBus(Buf<Node>(),Buf<U64>(),true)
+
+fun actorBus(count: U64, session: U64): ActorBus {
+  var peers = Buf<Node>()
+  var endpoints = Buf<U64>()
+  if (count <= MAX_WORKERS && session != 0u64) {
+    for (i in 0u64 until count) {
+      var peer = node(i + 1u64,count,session,1u64)
+      endpoints.push(spawnActor(peer))
+      peers.push(peer)
+    }
+  }
+  ActorBus(peers,endpoints,false)
+}
+
+fun carry(bus: &mut ActorBus, m: Envelope): Envelope {
+  val a = m.src
+  val b = m.dst
+  if (a >= bus.peers.len || b >= bus.peers.len || m.kind == 0u64) { return noEnvelope() }
+  val src = bus.endpoints[a]
+  val dst = bus.endpoints[b]
+  val bytes = encodeEnvelope(m)
+  var received = Bytes()
+  for (index in 0u64 until WAVE_BYTES / 8u64) {
+    val tag = index + 1u64
+    val word = readWord(bytes,index * 8u64)
+    if (send(bus.peers[a],src,dst,tag,word) != OK) { return noEnvelope() }
+    if (a != b) {
+      val f = front(bus.peers[a],b + 1u64)
+      val frame = decodeFrame(encodeFrame(f))
+      if (acceptFrame(bus.peers[b],a + 1u64,frame) != OK ||
+          sent(bus.peers[a],b + 1u64,f.seq) != OK) { return noEnvelope() }
+    }
+    if (arm(bus.peers[b],dst,tag,NEVER) != OK) { return noEnvelope() }
+    val r = step(bus.peers[b])
+    if (r.status != OK || r.signal.src != src || r.signal.dst != dst || r.signal.tag != tag) {
+      return noEnvelope()
+    }
+    pushWord(received,r.signal.value)
+  }
+  decodeEnvelope(received)
+}
+
+fun pumpTransfer(s: &mut Cluster, bus: &mut ActorBus, lane: U64, kind: U64): Bool {
+  if (bus.direct) { return deliverTransfer(s,lane,kind) }
+  val m = peekTransfer(s,lane,kind)
+  val decoded = carry(bus,m)
+  if (receiveTransfer(s,lane,decoded) != ACCEPTED) {
+    s.phase = ABORTED
+    return false
+  }
+  true
+}

@@ -1,0 +1,7 @@
+[
+  {"defect":"seal treated as completion", "path":[0,1,2,3,4,5,6,7,8,9,10,11,16,18]},
+  {"defect":"duplicate admitted twice", "path":[0,1,2,3,4,5,6,7,8,9,10,11,12,40,39]},
+  {"defect":"arrival order replaces registration order", "path":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,15,14]},
+  {"defect":"stale packet revives work", "path":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,16,17,18,19,20,22,41,21,23,24,39]},
+  {"defect":"repeated ACK settles another route", "path":[0,1,2,3,4,5,6,7,8,9,10,11,12,14,16,18,20,44,39]}
+]

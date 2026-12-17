@@ -244,7 +244,7 @@ See the [verification matrix](actors/verification.md) for the 69 runtime functio
 
 The [serial model](acceptance/dst/model.clvr) supplies callback order to `check_mailboxes` in [mailboxes.py](tests/dst/mailboxes.py). It routes packet arrivals across two actor nodes and departures locally. The check exercises 1,756 workloads and 135,975 mailbox operations. The adapter packs the corpus tick and payload into 32 bits each. This is a test encoding.
 
-`Node.now` governs actor waits. The [event worker](runtime/driver.clvr) commits model time. Elapsed machine time measures execution. Keep these three clocks separate. An empty inbox cannot establish distributed quiescence. Per-peer FIFO cannot decide which of two same-tick packets wins a simulated queue. See the [distributed simulation plan](docs/deterministic-simulation-testing.md) for the future synchronization layer.
+`Node.now` governs actor waits. The [event worker](runtime/driver.clvr) commits model time. Elapsed machine time measures execution. Keep these three clocks separate. An empty inbox cannot establish distributed quiescence. Per-peer FIFO cannot decide which of two same-tick packets wins a simulated queue. The [virtual coordinator](distributed/src/waves.clvr) now establishes same-tick order across separate worker queues in one process. The [transfer barrier](distributed/src/transfer.clvr) requires acknowledgements for all nonempty batches before the next round. The [virtual actor adapter](distributed/src/bus.clvr) carries serialized events, manifests and receipts. See the [implementation checklist](distributed/README.md) for bounds and remaining fault and deployment work.
 
 ## Handoff
 

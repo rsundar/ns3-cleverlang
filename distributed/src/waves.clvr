@@ -1,0 +1,168 @@
+package waves
+import eventruntime.*
+import ns3events.*
+
+// Closed-input virtual cluster. A global rank is the index in the append-only
+// event ledger. Local queue UIDs preserve the subsequence admitted to each worker.
+const ROOTS: U64 = 0u64
+const REPORTING: U64 = 1u64
+const RUNNING: U64 = 2u64
+const DRAINED: U64 = 3u64
+const ABORTED: U64 = 4u64
+const NO_RANK: U64 = 0xffffffffffffffffu64
+const MAX_WORKERS: U64 = 8u64
+const MAX_REGISTRATIONS: U64 = 65536u64
+
+data Event(val tick: U64, val context: U32, val label: U32, val payload: U64)
+data Child(val parent: U64, val ordinal: U64, val event: Event)
+data Participant(val queue: Worker, val reported: Bool, val sealed: Bool,
+                 val active: U64, val emitted: U64)
+data Cluster(val placement: Buf<U64>, val workers: Buf<Participant>, val budget: U64,
+             val ledger: Buf<Event>, val staged: Buf<Child>, val round: U64,
+             val runId: U64, val epoch: U64, val links: Buf<Route>, val emissions: U64,
+             val phase: U64, val minimum: U64, val tick: U64, val completed: U64)
+
+fun cluster(placement: Buf<U64>, count: U64, budget: U64): Cluster {
+  clusterSession(placement,count,budget,1u64,1u64)
+}
+
+fun clusterSession(placement: Buf<U64>, count: U64, budget: U64, runId: U64, epoch: U64): Cluster {
+  var participants = Buf<Participant>()
+  var valid = runId != 0u64 && epoch != 0u64 && count > 0u64 && count <= MAX_WORKERS && budget > 0u64 && budget <= MAX_REGISTRATIONS
+  for (i in 0u64 until placement.len) {
+    if (placement[i] >= count) { valid = false }
+  }
+  if (valid) {
+    for (i in 0u64 until count) {
+      participants.push(Participant(worker(4u32),false,false,NO_RANK,0u64))
+    }
+  }
+  Cluster(placement,participants,budget,Buf<Event>(),Buf<Child>(),0u64,runId,epoch,Buf<Route>(),0u64,
+          if (valid) { ROOTS } else { ABORTED },EMPTY,0u64,0u64)
+}
+
+fun eligible(eventTick: U64, grant: U64): Bool = eventTick == grant && grant <= MAX_TICK
+fun leastTick(a: U64, b: U64): U64 = if (a < b) { a } else { b }
+fun precedesChild(p: U64, i: U64, q: U64, j: U64): Bool = p < q || (p == q && i < j)
+
+private fun abortRun(s: &mut Cluster): Bool {
+  s.phase = ABORTED
+  false
+}
+
+private fun admitEvent(s: &mut Cluster, e: Event): Bool {
+  if (e.context.toU64() >= s.placement.len || s.ledger.len >= s.budget ||
+      e.tick < s.tick || e.tick > MAX_TICK) { return abortRun(s) }
+  val id = s.placement[e.context.toU64()]
+  val g = Grant(TAKE,e.tick,s.ledger.len.truncU32())
+  if (workerStep(s.workers[id].queue,g,false,0u64) != TAKE) { return abortRun(s) }
+  s.ledger.push(e)
+  true
+}
+
+fun rootEvent(s: &mut Cluster, e: Event): Bool {
+  if (s.phase != ROOTS) { return false }
+  admitEvent(s,e)
+}
+
+fun closeRoots(s: &mut Cluster): Bool {
+  if (s.phase != ROOTS) { return false }
+  s.phase = REPORTING
+  true
+}
+
+// A report samples the real queue once, including EMPTY for idle participants.
+// No admission is permitted between the first report and the grant.
+fun report(s: &mut Cluster, id: U64, round: U64): Bool {
+  if (s.phase != REPORTING || round != s.round || id >= s.workers.len ||
+      s.workers[id].reported) { return false }
+  s.minimum = leastTick(s.minimum,peekWorker(s.workers[id].queue).tick)
+  s.workers[id].reported = true
+  true
+}
+
+fun grantWave(s: &mut Cluster): Bool {
+  if (s.phase != REPORTING || s.staged.len != 0u64) { return false }
+  for (i in 0u64 until s.workers.len) {
+    if (!s.workers[i].reported) { return false }
+  }
+  if (s.minimum == EMPTY) {
+    if (s.completed != s.ledger.len) { return abortRun(s) }
+    s.phase = DRAINED
+  } else {
+    if (s.minimum < s.tick) { return abortRun(s) }
+    s.tick = s.minimum
+    s.phase = RUNNING
+  }
+  true
+}
+
+private fun available(s: &Cluster, id: U64, round: U64): Bool =
+  s.phase == RUNNING && s.round == round && id < s.workers.len && !s.workers[id].sealed
+
+// Return the rank to the owning handler. A worker may have one active callback.
+fun dispatchEvent(s: &mut Cluster, id: U64, round: U64): U64 {
+  if (!available(s,id,round) || s.workers[id].active != NO_RANK) { return NO_RANK }
+  val head = peekWorker(s.workers[id].queue)
+  if (!eligible(head.tick,s.tick)) { return NO_RANK }
+  val rank = head.slot.toU64()
+  if (rank >= s.ledger.len || s.ledger[rank].tick != s.tick ||
+      s.placement[s.ledger[rank].context.toU64()] != id ||
+      workerStep(s.workers[id].queue,Grant(DISPATCH,s.tick,0u32),false,0u64) != DISPATCH) {
+    s.phase = ABORTED
+    return NO_RANK
+  }
+  s.workers[id].active = rank
+  s.workers[id].emitted = 0u64
+  rank
+}
+
+// One immutable sender record per accepted emission, including local traffic.
+fun emitChild(s: &mut Cluster, id: U64, round: U64, parent: U64, e: Event): Bool {
+  if (!available(s,id,round) || parent == NO_RANK || s.workers[id].active != parent) { return false }
+  if (s.ledger.len + s.emissions >= s.budget || e.tick < s.tick || e.tick > MAX_TICK ||
+      e.context.toU64() >= s.placement.len) { return abortRun(s) }
+  val ordinal = s.workers[id].emitted
+  enqueueChild(s,id,s.placement[e.context.toU64()],Child(parent,ordinal,e))
+  s.workers[id].emitted = ordinal + 1u64
+  true
+}
+
+fun finishEvent(s: &mut Cluster, id: U64, round: U64, rank: U64): Bool {
+  if (!available(s,id,round) || rank == NO_RANK || s.workers[id].active != rank) { return false }
+  s.workers[id].active = NO_RANK
+  s.completed = s.completed + 1u64
+  true
+}
+
+fun sealWave(s: &mut Cluster, id: U64, round: U64): Bool {
+  if (!available(s,id,round) || s.workers[id].active != NO_RANK ||
+      peekWorker(s.workers[id].queue).tick <= s.tick) { return false }
+  s.workers[id].sealed = true
+  true
+}
+
+// Every nonempty directed batch owes one receipt. No local queue can see
+// a child before the last acknowledgement, even at the same model tick.
+fun commitWave(s: &mut Cluster): Bool {
+  if (s.phase != EXCHANGING) { return false }
+  for (i in 0u64 until s.links.len) {
+    if (!s.links[i].acknowledged) { return false }
+  }
+  if (s.staged.len != s.emissions) { return abortRun(s) }
+  for (i in 0u64 until s.staged.len) {
+    val e = s.staged[i].event
+    if (!admitEvent(s,e)) { return false }
+  }
+  s.links.truncate(0u64)
+  s.emissions = 0u64
+  s.staged.truncate(0u64)
+  for (i in 0u64 until s.workers.len) {
+    s.workers[i].reported = false
+    s.workers[i].sealed = false
+  }
+  s.round = s.round + 1u64
+  s.minimum = EMPTY
+  s.phase = REPORTING
+  true
+}

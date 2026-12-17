@@ -6,6 +6,8 @@ The independent [distributed actor runtime](actors/README.md) implements a subse
 
 [Runtime architecture and BEAM checklist](architecture.md) · [Standalone integration](actors/integration.md) · [BEAM source review](actors/beam-review.md) · [Actor verification matrix](actors/verification.md) · [Agent handoff](architecture.md#handoff)
 
+[Distributed event checklist](distributed/README.md) · Run `python3 -B tests/dst/verify.py --waves` for the single-process virtual scheduler, actor transfers, placement tests and exhaustive two-worker graph.
+
 ## Event scheduler benchmarks
 
 With **one million events pending**, the native runtime processed one million replacements in **180.13 ms**. That gives it **1.80× the throughput** of ns-3's default Map scheduler and **1.05×** that of reverse Calendar, the fastest ns-3 scheduler in this comparison.

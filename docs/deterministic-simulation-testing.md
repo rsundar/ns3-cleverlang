@@ -1,5 +1,7 @@
 # Deterministic simulation testing for a distributed event runtime
 
+See the [implementation checklist](../distributed/README.md) for current status, tests and limits.
+
 **Design proposal against [ff68b24](https://github.com/rsundar/ns3-cleverlang/tree/ff68b2439e47e3ee22494a95d201af615b692274).** Build the test environment before committing to a transport or a cluster scheduler.
 
 For a finite, closed workload, moving a simulated node between machines must preserve its observable event history. A slow link between machines may increase execution time. It must never add nanoseconds to the simulated link, change who wins a queue, or silently lose a simulated packet. A run may also terminate with an explicit failure under the failure policy below. Only a complete run that matches the serial result can publish success.

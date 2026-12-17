@@ -1,0 +1,18 @@
+package wavetest
+
+// Execute the entire placement matrix in a compiled process.
+fun main(io: &mut Io) {
+  for (profile in 0u32 until 3u32) {
+    io.out.printU64(campaign(profile))
+  }
+  io.out.printU64(actorCampaign())
+  for (fault in 0u64 until 6u64) {
+    val result = exploreTransfers(fault)
+    io.out.printU64(result.states)
+    io.out.printU64(result.edges)
+    io.out.printU64(result.ends)
+    io.out.printU64(result.error)
+    io.out.printU64(result.path.len)
+    for (i in 0u64 until result.path.len) { io.out.printU64(result.path[i]) }
+  }
+}

@@ -1,0 +1,9 @@
+[package]
+name = "wavetest"
+
+[deps]
+waves = { path = "../../../distributed" }
+dst = { path = ".." }
+ns3events = { path = "../../.." }
+eventruntime = { path = "../../../runtime" }
+actors = { path = "../../../actors" }

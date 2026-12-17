@@ -1,0 +1,178 @@
+package wavetest
+import dst.*
+import waves.*
+import ns3events.*
+import eventruntime.*
+
+law unique_minimum(a: U64, b: U64):
+  (leastTick(a,b) == a || leastTick(a,b) == b) &&
+  leastTick(a,b) <= a && leastTick(a,b) <= b
+  proof by bv
+
+law report_order(a: U64, b: U64, c: U64):
+  leastTick(leastTick(a,b),c) == leastTick(c,leastTick(b,a))
+  proof by bv
+
+law empty_cut(a: U64, b: U64):
+  (leastTick(a,b) == EMPTY) == (a == EMPTY && b == EMPTY)
+  proof by bv
+
+law no_early_dispatch(head: U64, tick: U64):
+  !eligible(head,tick) || (head == tick && head <= MAX_TICK && head != EMPTY)
+  proof by bv
+
+law parent_precedence(p: U64, i: U64, q: U64, j: U64):
+  p >= q || precedesChild(p,i,q,j)
+  proof by bv
+
+law ordinal_precedence(p: U64, i: U64, j: U64):
+  precedesChild(p,i,p,j) == (i < j)
+  proof by bv
+
+law strict_child_order(p: U64, i: U64, q: U64, j: U64):
+  (p == q && i == j) || precedesChild(p,i,q,j) != precedesChild(q,j,p,i)
+  proof by bv
+
+test "all reports, callbacks and seals are required, even for idle owners" {
+  var placement = Buf<U64>()
+  placement.push(0u64)
+  var s = cluster(placement,2u64,3u64)
+  val e = Event(9u64,0u32,1u32,7u64)
+  check(rootEvent(s,e) && closeRoots(s) && !rootEvent(s,e))
+  check(report(s,0u64,0u64) && !report(s,0u64,0u64) && !grantWave(s))
+  check(report(s,1u64,0u64) && grantWave(s) && s.tick == 9u64)
+  check(!sealWave(s,0u64,0u64) && dispatchEvent(s,0u64,0u64) == 0u64)
+  check(!sealWave(s,0u64,0u64) && !finishEvent(s,0u64,0u64,1u64))
+  check(!emitChild(s,1u64,0u64,0u64,e) && emitChild(s,0u64,0u64,0u64,e))
+  check(finishEvent(s,0u64,0u64,0u64) && !finishEvent(s,0u64,0u64,0u64))
+  check(dispatchEvent(s,0u64,0u64) == NO_RANK && sealWave(s,0u64,0u64))
+  check(!beginTransfers(s) && sealWave(s,1u64,0u64) && exchangeWave(s,true))
+  check(!report(s,0u64,0u64) && report(s,0u64,1u64) && report(s,1u64,1u64))
+  check(grantWave(s) && s.tick == 9u64 && s.phase == RUNNING)
+  check(dispatchEvent(s,0u64,0u64) == NO_RANK && dispatchEvent(s,0u64,1u64) == 1u64)
+}
+
+test "reverse callbacks admit by parent rank and then by child ordinal" {
+  var placement = Buf<U64>()
+  placement.push(0u64)
+  placement.push(1u64)
+  var s = cluster(placement,2u64,5u64)
+  check(rootEvent(s,Event(5u64,0u32,0u32,0u64)) && rootEvent(s,Event(5u64,1u32,1u32,0u64)))
+  check(closeRoots(s) && report(s,1u64,0u64) && report(s,0u64,0u64) && grantWave(s))
+  for (i in 0u64 until 2u64) {
+    val w = 1u64 - i
+    check(dispatchEvent(s,w,0u64) == w)
+    check(emitChild(s,w,0u64,w,Event(5u64,1u32,2u32,w * 2u64)))
+    if (w == 0u64) { check(emitChild(s,w,0u64,w,Event(5u64,1u32,3u32,1u64))) }
+    check(finishEvent(s,w,0u64,w) && sealWave(s,w,0u64))
+  }
+  check(exchangeWave(s,false) && s.ledger.len == 5u64)
+  for (i in 0u64 until 3u64) { check(s.ledger[i + 2u64].payload == i) }
+}
+
+test "empty input drains, invalid placement, overflow and past children abort" {
+  var zero = cluster(Buf<U64>(),2u64,1u64)
+  check(closeRoots(zero) && report(zero,0u64,0u64) && !grantWave(zero))
+  check(report(zero,1u64,0u64) && grantWave(zero) && zero.phase == DRAINED)
+  var bad = Buf<U64>()
+  bad.push(2u64)
+  check(cluster(bad,2u64,1u64).phase == ABORTED)
+  for (mode in 0u64 until 3u64) {
+    var ids = Buf<U64>()
+    ids.push(0u64)
+    var s = cluster(ids,1u64,mode + 1u64)
+    check(rootEvent(s,Event(7u64,0u32,0u32,0u64)) && closeRoots(s))
+    check(report(s,0u64,0u64) && grantWave(s) && dispatchEvent(s,0u64,0u64) == 0u64)
+    val tick = if (mode == 0u64) { 7u64 } else if (mode == 1u64) { 6u64 } else { EMPTY }
+    check(!emitChild(s,0u64,0u64,0u64,Event(tick,0u32,1u32,0u64)) && s.phase == ABORTED)
+  }
+}
+
+test "checker rejects wrong winner and missing tail" {
+  val reference = serial(FIXTURE,0u32)
+  var rows = simulate(FIXTURE,0u32,2u64,4u64,true)
+  check(agrees(rows,reference))
+  val saved = rows[2u64]
+  rows[2u64] = rows[3u64]
+  rows[3u64] = saved
+  check(!agrees(rows,reference))
+  rows.truncate(2u64)
+  check(!agrees(rows,reference))
+}
+
+law session_isolation(r: U64, e: U64, w: U64, x: U64, y: U64, z: U64):
+  !sameSession(r,e,w,x,y,z) || (r == x && e == y && w == z)
+  proof by bv
+
+law no_missing_record_ack(n: U64, delivered: U64):
+  !completeBatch(n,delivered) || (n > 0u64 && n == delivered)
+  proof by bv
+
+law last_record_enables_ack(n: U64):
+  n == 0u64 || completeBatch(n,n)
+  proof by bv
+
+law contiguous_delivery(seq: U64, received: U64, issued: U64):
+  !nextRecord(seq,received,issued) ||
+  (seq > received && seq <= issued && seq -% received == 1u64)
+  proof by bv
+
+law replay_cannot_advance(seq: U64, received: U64, issued: U64):
+  seq > received || !nextRecord(seq,received,issued)
+  proof by bv
+
+law max_sequence_stops(seq: U64, issued: U64):
+  !nextRecord(seq,0xffffffffffffffffu64,issued)
+  proof by bv
+
+test "full data slot does not block seal, duplicate cannot consume another credit" {
+  var ids = Buf<U64>()
+  ids.push(0u64)
+  ids.push(1u64)
+  var s = clusterSession(ids,2u64,3u64,99u64,2u64)
+  check(rootEvent(s,Event(1u64,0u32,7u32,0u64)) && closeRoots(s))
+  check(report(s,0u64,0u64) && report(s,1u64,0u64) && grantWave(s))
+  check(dispatchEvent(s,0u64,0u64) == 0u64)
+  for (i in 0u64 until 2u64) {
+    check(emitChild(s,0u64,0u64,0u64,Event(1u64,1u32,8u32,i)))
+  }
+  check(finishEvent(s,0u64,0u64,0u64) && sealWave(s,0u64,0u64) && sealWave(s,1u64,0u64))
+  check(beginTransfers(s) && sendTransfer(s,0u64,RECORD) && !sendTransfer(s,0u64,RECORD))
+  val first = peekTransfer(s,0u64,RECORD)
+  check(sendTransfer(s,0u64,MANIFEST) && deliverTransfer(s,0u64,MANIFEST))
+  check(!sendTransfer(s,0u64,RECEIPT) && !commitWave(s) && !grantWave(s))
+  for (i in 0u64 until 14u64) {
+    var bytes = encodeEnvelope(first)
+    val at = i * 8u64
+    bytes[at] = bytes[at] ^ 1u8
+    check(receiveTransfer(s,0u64,decodeEnvelope(bytes)) == REJECTED)
+    check(peekTransfer(s,0u64,RECORD) == first && s.staged.len == 0u64)
+  }
+  check(deliverTransfer(s,0u64,RECORD) && sendTransfer(s,0u64,RECORD))
+  check(receiveTransfer(s,0u64,first) == DUPLICATE && s.staged.len == 1u64)
+  check(!sendTransfer(s,0u64,RECEIPT) && deliverTransfer(s,0u64,RECORD))
+  check(sendTransfer(s,0u64,RECEIPT) && !commitWave(s))
+  val ack = peekTransfer(s,0u64,RECEIPT)
+  check(ack.src == 1u64 && ack.dst == 0u64 && ack.sequence == 2u64)
+  check(receiveTransfer(s,0u64,ack) == ACCEPTED && receiveTransfer(s,0u64,ack) == DUPLICATE)
+  check(commitWave(s) && s.ledger.len == 3u64 && receiveTransfer(s,0u64,first) == REJECTED)
+}
+
+test "wire length, version, unused control words and narrowing are validated" {
+  val child = Child(7u64,8u64,Event(MAX_TICK,0xffffffffu32,0xffffffffu32,NO_RANK))
+  val m = Envelope(RECORD,1u64,2u64,3u64,0u64,1u64,1u64,child)
+  val encoded = encodeEnvelope(m)
+  check(encoded.len == WAVE_BYTES && decodeEnvelope(encoded) == m)
+  for (i in 0u64 until WAVE_BYTES) {
+    var short = encoded.share()
+    short.truncate(i)
+    check(decodeEnvelope(short).kind == 0u64)
+  }
+  var long = encoded.share()
+  long.push(0u8)
+  check(decodeEnvelope(long).kind == 0u64)
+  var overflow = encoded.share()
+  overflow[92u64] = 1u8
+  check(decodeEnvelope(overflow).kind == 0u64)
+  check(decodeEnvelope(encodeEnvelope(Envelope(MANIFEST,1u64,2u64,3u64,0u64,1u64,1u64,child))).kind == 0u64)
+}

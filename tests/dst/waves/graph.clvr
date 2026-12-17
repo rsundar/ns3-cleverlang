@@ -1,0 +1,242 @@
+package wavetest
+import waves.*
+import eventruntime.*
+
+// Independent partial order for two simultaneous roots. Each owner emits one
+// zero-delay child to owner 1. Action numbers are stable replay identifiers.
+// Each bit records one completed action. A copy is absent (0), one of six
+// retained envelopes (1..6), or spent (7). Routes are named by source.
+data Cut(val done: U64, val copy: U64)
+data Visit(val cut: Cut, val parent: U64, val op: U64)
+data Exploration(val states: U64, val edges: U64, val ends: U64, val error: U64, val path: Buf<U64>)
+fun happened(c: Cut, op: U64): Bool = (c.done & (1u64 << op)) != 0u64
+fun cutKey(c: Cut): U64 = 1u64 + c.done * 8u64 + c.copy
+fun actionId(op: U64): U64 =
+  if (op < 40u64) { op } else { 14u64 + (op - 40u64) / 2u64 * 4u64 + op % 2u64 }
+
+// 40..45 deliver and retain a duplicate. 39 delivers that copy at any
+// subsequent boundary, including after commit or global termination.
+fun enabled(c: Cut, op: U64): Bool {
+  if (op == 39u64) { return c.copy > 0u64 && c.copy < 7u64 }
+  if (op >= 40u64 && c.copy != 0u64) { return false }
+  val a = actionId(op)
+  if (happened(c,a)) { return false }
+  if (a < 2u64) { return true }
+  if (a == 2u64 || a == 11u64 || a == 24u64 || a == 27u64 || a == 34u64 || a == 38u64) {
+    return happened(c,a - 1u64) && happened(c,a - 2u64)
+  }
+  if (a <= 4u64) { return happened(c,2u64) }
+  if (a <= 10u64) { return happened(c,a - 2u64) }
+  if (a <= 13u64 || (a >= 16u64 && a <= 17u64)) { return happened(c,11u64) }
+  if (a == 20u64 || a == 21u64) {
+    return happened(c,a - 6u64) && happened(c,a - 2u64)
+  }
+  if (a <= 23u64) { return happened(c,a - 2u64) }
+  if (a <= 26u64) { return happened(c,24u64) }
+  if (a <= 31u64) { return happened(c,a - 1u64) }
+  if (a == 32u64) { return happened(c,27u64) }
+  if (a == 33u64) { return happened(c,31u64) }
+  if (a == 35u64) { return happened(c,34u64) }
+  happened(c,35u64)
+}
+
+fun successor(c: Cut, op: U64): Cut {
+  if (op == 39u64) { return Cut(c.done,7u64) }
+  Cut(c.done | (1u64 << actionId(op)),if (op >= 40u64) { op - 39u64 } else { c.copy })
+}
+
+fun exampleCluster(): Cluster {
+  var placement = Buf<U64>()
+  placement.push(0u64)
+  placement.push(1u64)
+  var s = clusterSession(placement,2u64,4u64,37u64,11u64)
+  rootEvent(s,Event(10u64,0u32,10u32,0u64))
+  rootEvent(s,Event(10u64,1u32,11u32,1u64))
+  closeRoots(s)
+  s
+}
+
+fun laneOf(s: &Cluster, src: U64): U64 {
+  for (i in 0u64 until s.links.len) { if (s.links[i].src == src) { return i } }
+  NO_RANK
+}
+
+fun perform(s: &mut Cluster, copy: &mut Envelope, op: U64, fault: U64): Bool {
+  if (op == 39u64) {
+    val src = if (copy.kind == RECEIPT) { copy.dst } else { copy.src }
+    val lane = laneOf(s,src)
+    val expected = if (s.phase == EXCHANGING && s.round == 0u64) { DUPLICATE } else { REJECTED }
+    val r = receiveTransfer(s,lane,copy)
+    if (fault == 5u64 && copy.kind == RECEIPT && r == DUPLICATE) {
+      s.links[1u64 - lane].acknowledged = true
+    }
+    if (fault == 2u64 && copy.kind == RECORD && r == DUPLICATE) { s.staged.push(copy.child) }
+    if (fault == 4u64 && s.round > 0u64 && copy.kind == RECORD) { s.staged.push(copy.child) }
+    return r == expected
+  }
+  val a = actionId(op)
+  if (a < 2u64) { return report(s,a,0u64) }
+  if (a == 2u64 || a == 27u64 || a == 38u64) { return grantWave(s) }
+  if (a <= 4u64) { return dispatchEvent(s,a - 3u64,0u64) == a - 3u64 }
+  if (a <= 6u64) {
+    val src = a - 5u64
+    return emitChild(s,src,0u64,src,Event(10u64,1u32,(20u64 + src).truncU32(),src))
+  }
+  if (a <= 8u64) { return finishEvent(s,a - 7u64,0u64,a - 7u64) }
+  if (a <= 10u64) { return sealWave(s,a - 9u64,0u64) }
+  if (a == 11u64 || a == 34u64) { return beginTransfers(s) }
+  if (a <= 23u64) {
+    val lane = laneOf(s,a % 2u64)
+    val kind = (a - 12u64) / 4u64 + 1u64
+    if (a % 4u64 < 2u64) { return sendTransfer(s,lane,kind) }
+    val m = peekTransfer(s,lane,kind)
+    if (op >= 40u64) { copy = m }
+    if (receiveTransfer(s,lane,decodeEnvelope(encodeEnvelope(m))) != ACCEPTED) { return false }
+    if (fault == 1u64 && kind == MANIFEST && s.links[lane].received == 0u64) {
+      s.links[lane].acknowledged = true
+    }
+    if (fault == 3u64 && a == 14u64 && s.staged.len == 2u64) {
+      val first = s.staged[0u64]
+      s.staged[0u64] = s.staged[1u64]
+      s.staged[1u64] = first
+    }
+    return true
+  }
+  if (a == 24u64 || a == 35u64) { return commitWave(s) }
+  if (a <= 26u64) { return report(s,a - 25u64,1u64) }
+  if (a == 28u64 || a == 30u64) { return dispatchEvent(s,1u64,1u64) == (a - 28u64) / 2u64 + 2u64 }
+  if (a <= 31u64) { return finishEvent(s,1u64,1u64,(a - 29u64) / 2u64 + 2u64) }
+  if (a <= 33u64) { return sealWave(s,a - 32u64,1u64) }
+  report(s,a - 36u64,2u64)
+}
+
+fun flag(b: Bool): U64 = if (b) { 1u64 } else { 0u64 }
+fun consistent(s: &Cluster, c: Cut): Bool {
+  val admitted = happened(c,24u64)
+  val end = happened(c,35u64)
+  val round = flag(admitted) + flag(end)
+  val running = happened(c,2u64) && !admitted || happened(c,27u64) && !end
+  val moving = happened(c,11u64) && !admitted || happened(c,34u64) && !end
+  val phase = if (happened(c,38u64)) { DRAINED } else if (moving) { EXCHANGING }
+    else if (running) { RUNNING } else { REPORTING }
+  if (s.phase != phase || s.round != round || s.tick != flag(happened(c,2u64)) * 10u64 ||
+      s.ledger.len != 2u64 + 2u64 * flag(admitted)) { return false }
+  val finished = flag(happened(c,7u64)) + flag(happened(c,8u64)) +
+    flag(happened(c,29u64)) + flag(happened(c,31u64))
+  if (s.completed != finished) { return false }
+  var staged = 0u64
+  var emitted = 0u64
+  for (i in 0u64 until 2u64) {
+    val reportOp = if (end) { 36u64 } else if (admitted) { 25u64 } else { 0u64 }
+    val sealOp = if (admitted) { 32u64 } else { 9u64 }
+    val active = if (happened(c,3u64+i) && !happened(c,7u64+i)) { i }
+      else if (i == 1u64 && happened(c,28u64) && !happened(c,29u64)) { 2u64 }
+      else if (i == 1u64 && happened(c,30u64) && !happened(c,31u64)) { 3u64 }
+      else { NO_RANK }
+    if (s.workers[i].reported != happened(c,reportOp+i) ||
+        s.workers[i].sealed != (!end && happened(c,sealOp+i)) || s.workers[i].active != active) { return false }
+    val pending = flag(!happened(c,3u64+i)) + (if (i == 1u64 && admitted) {
+      2u64 - flag(happened(c,28u64)) - flag(happened(c,30u64)) } else { 0u64 })
+    if (s.workers[i].queue.registered - s.workers[i].queue.processed != pending) { return false }
+    if (admitted) {
+      if (s.ledger[2u64+i] != Event(10u64,1u32,(20u64+i).truncU32(),i)) { return false }
+    } else if (happened(c,5u64+i)) {
+      val lane = laneOf(s,i)
+      if (lane >= s.links.len) { return false }
+      emitted = emitted + 1u64
+      val record = happened(c,14u64+i)
+      val manifest = happened(c,18u64+i)
+      val ack = happened(c,22u64+i)
+      val control = if (happened(c,16u64+i) && !manifest) { MANIFEST }
+        else if (happened(c,20u64+i) && !ack) { RECEIPT } else { 0u64 }
+      if (s.links[lane].issued != flag(happened(c,12u64+i)) ||
+          s.links[lane].received != flag(record) || s.links[lane].expected != flag(manifest) ||
+          s.links[lane].acknowledged != ack || s.links[lane].control.kind != control ||
+          s.links[lane].dataSlot.kind != flag(happened(c,12u64+i) && !record) ||
+          readyToSend(s.links[lane],RECEIPT) != (record && manifest && !happened(c,20u64+i))) { return false }
+      if (record) {
+        if (s.staged.len <= staged || s.staged[staged].parent != i || s.staged[staged].ordinal != 0u64) { return false }
+        staged = staged + 1u64
+      }
+    }
+  }
+  s.staged.len == staged && s.links.len == emitted && s.emissions == emitted
+}
+
+// BFS stores the first predecessor of each full key. Probing compares the
+// entire key. Exhaustion and a bad predecessor are failures, never coverage.
+fun remember(table: &mut Buf<U64>, key: U64): U64 {
+  var i = (key *% 11400714819323198485u64) >> 48u64
+  for (n in 0u64 until table.len) {
+    if (table[i] == key) { return 0u64 }
+    if (table[i] == 0u64) { table[i] = key; return 1u64 }
+    i = (i + 1u64) % table.len
+  }
+  2u64
+}
+
+fun prefix(todo: &Buf<Visit>, index: U64): Buf<U64> {
+  var reverse = Buf<U64>()
+  var pos = index
+  while (pos > 0u64) decreases (pos) {
+    reverse.push(todo[pos].op)
+    pos = todo[pos].parent
+  }
+  var path = Buf<U64>()
+  for (i in 0u64 until reverse.len) { path.push(reverse[reverse.len - 1u64 - i]) }
+  path
+}
+
+fun replayEdge(path: &Buf<U64>, op: U64, c: Cut, fault: U64): Bool {
+  var s = exampleCluster()
+  var held = noEnvelope()
+  for (i in 0u64 until path.len) {
+    if (!perform(s,held,path[i],fault)) { return false }
+  }
+  if (!perform(s,held,op,fault) || !consistent(s,c)) { return false }
+  // Assert that missing reports and receipts cannot be bypassed even if
+  // the coordinator actively attempts an early grant or admission.
+  if (s.phase == REPORTING && !enabled(c,2u64) && !enabled(c,27u64) &&
+      !enabled(c,38u64) && grantWave(s)) { return false }
+  if (s.phase == EXCHANGING && !enabled(c,24u64) && !enabled(c,35u64) && commitWave(s)) { return false }
+  consistent(s,c)
+}
+
+fun exploreTransfers(fault: U64): Exploration {
+  var seen = Buf<U64>.withCapacity(65536u64)
+  for (i in 0u64 until 65536u64) { seen.push(0u64) }
+  var todo = Buf<Visit>()
+  val base = Cut(0u64,0u64)
+  todo.push(Visit(base,0u64,0u64))
+  if (remember(seen,cutKey(base)) != 1u64 || !consistent(exampleCluster(),base)) {
+    return Exploration(0u64,0u64,0u64,1u64,Buf<U64>())
+  }
+  var cursor = 0u64
+  var edges = 0u64
+  var ends = 0u64
+  while (cursor < todo.len) decreases (seen.len - cursor) {
+    val c = todo[cursor].cut
+    var path = prefix(todo,cursor)
+    val before = edges
+    for (op in 0u64 until 46u64) {
+      if (enabled(c,op)) {
+        val dst = successor(c,op)
+        edges = edges + 1u64
+        // Monotonicity rules out a cycle with outstanding obligations.
+        if (cutKey(dst) <= cutKey(c) || !replayEdge(path,op,dst,fault)) {
+          path.push(op)
+          return Exploration(todo.len,edges,ends,2u64,path)
+        }
+        val fresh = remember(seen,cutKey(dst))
+        if (fresh == 2u64) { return Exploration(todo.len,edges,ends,3u64,path) }
+        if (fresh == 1u64) { todo.push(Visit(dst,cursor,op)) }
+      }
+    }
+    if (before == edges) {
+      if (!happened(c,38u64)) { return Exploration(todo.len,edges,ends,4u64,path) }
+      ends = ends + 1u64
+    }
+    cursor = cursor + 1u64
+  }
+  Exploration(todo.len,edges,ends,0u64,Buf<U64>())
+}

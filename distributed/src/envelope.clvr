@@ -1,0 +1,50 @@
+package waves
+import actors.*
+
+// Fourteen little-endian words. For a batch of N children, data uses 1..N
+// and both the seal and the reverse acknowledgement carry N. The session
+// and round are part of every identity, including control traffic.
+const WAVE_VERSION: U64 = 1u64
+const WAVE_BYTES: U64 = 112u64
+const RECORD: U64 = 1u64
+const MANIFEST: U64 = 2u64
+const RECEIPT: U64 = 3u64
+data Envelope(val kind: U64, val runId: U64, val epoch: U64, val round: U64,
+              val src: U64, val dst: U64, val sequence: U64, val child: Child)
+
+fun noChild(): Child = Child(0u64,0u64,Event(0u64,0u32,0u32,0u64))
+fun noEnvelope(): Envelope = Envelope(0u64,0u64,0u64,0u64,0u64,0u64,0u64,noChild())
+
+fun encodeEnvelope(m: Envelope): Bytes {
+  var b = Bytes()
+  pushWord(b,WAVE_VERSION)
+  pushWord(b,m.kind)
+  pushWord(b,m.runId)
+  pushWord(b,m.epoch)
+  pushWord(b,m.round)
+  pushWord(b,m.src)
+  pushWord(b,m.dst)
+  pushWord(b,m.sequence)
+  pushWord(b,m.child.parent)
+  pushWord(b,m.child.ordinal)
+  pushWord(b,m.child.event.tick)
+  pushWord(b,m.child.event.context.toU64())
+  pushWord(b,m.child.event.label.toU64())
+  pushWord(b,m.child.event.payload)
+  b
+}
+
+fun decodeEnvelope(b: &Bytes): Envelope {
+  if (b.len != WAVE_BYTES || readWord(b,0u64) != WAVE_VERSION) { return noEnvelope() }
+  val kind = readWord(b,8u64)
+  val context = readWord(b,88u64)
+  val label = readWord(b,96u64)
+  if (kind < RECORD || kind > RECEIPT || context > 0xffffffffu64 || label > 0xffffffffu64) {
+    return noEnvelope()
+  }
+  val e = Event(readWord(b,80u64),context.truncU32(),label.truncU32(),readWord(b,104u64))
+  val c = Child(readWord(b,64u64),readWord(b,72u64),e)
+  if (kind != RECORD && c != noChild()) { return noEnvelope() }
+  Envelope(kind,readWord(b,16u64),readWord(b,24u64),readWord(b,32u64),
+           readWord(b,40u64),readWord(b,48u64),readWord(b,56u64),c)
+}

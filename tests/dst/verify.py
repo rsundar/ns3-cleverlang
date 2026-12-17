@@ -1,6 +1,7 @@
 """Verify the serial models, actor runtime, production worker steps and GIL-independent virtual clocks."""
 import argparse
 import itertools
+import json
 import os
 from pathlib import Path
 import shutil
@@ -32,6 +33,51 @@ def prove(tmp):
         manifest = tmp / (name + ".json")
         run(CLEVER, "prove", source, "-o", manifest)
         run(CLEVER, "prove", source, "--verify", manifest)
+
+
+def check_waves(tmp):
+    laws = "tests/dst/waves/laws.clvr"
+    manifest = tmp / "waves.json"
+    run(CLEVER, "test", laws)
+    run(CLEVER, "prove", laws, "-o", manifest)
+    run(CLEVER, "prove", laws, "--verify", manifest)
+    entries = json.loads(manifest.read_text())["laws"]
+    verified = {e["name"] for e in entries if e["status"] == "proven (clever kernel)"}
+    if len(entries) != 13 or len(verified) != 13:
+        raise RuntimeError("Incomplete wave proof manifest")
+    # All placements of two sources and one destination for the small cases.
+    # Random workloads use a fixed cyclic mapping at each worker count.
+    placements = sum(n ** 3 for n in (1, 2, 4, 8))
+    expected = [2 * placements, 729 * 2 * placements, 1026 * 2 * 4, 1756 * 4]
+    witnesses = json.loads((ROOT / "tests/dst/waves/counterexamples.json").read_text())
+    binary = tmp / "wave-check"
+    run(CLEVER, "c", "tests/dst/waves/main.clvr", "--exe", "-o", binary)
+    instrumented = tmp / "wave-asan"
+    run("clang", "-std=c11", "-O1", "-g", "-pthread", "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=all", str(binary) + ".c", "-o", instrumented)
+    for program in (binary, instrumented):
+        output = run(program, stdout=subprocess.PIPE, text=True, timeout=180).stdout
+        values = [int(value) for value in output.split()]
+        totals = values[:4]
+        values = values[4:]
+        if totals != expected:
+            raise RuntimeError(f"{program.name}: expected {expected}, got {totals}. "
+                               "A short total is the first failing case in that profile.")
+        for case in [None, *witnesses]:
+            if len(values) < 5:
+                raise RuntimeError("Truncated transfer graph report")
+            states, edges, terminals, error, size = values[:5]
+            path, values = values[5:5 + size], values[5 + size:]
+            if case is None:
+                if (states, edges, terminals, error, size) != (673, 1842, 2, 0, 0):
+                    raise RuntimeError(f"Transfer graph {states=} {edges=} {terminals=} "
+                                       f"{error=} shortest path {path}")
+            elif error != 2 or path != case["path"] or size != len(path):
+                raise RuntimeError(f"Expected {case}, got error {error}, path {path}")
+        if values:
+            raise RuntimeError("Unexpected additional graph output")
+        print(f"{program.name}: {sum(totals[:3])} direct and {totals[3]} actor runs, "
+              f"673 states, 1842 edges, two drained terminals, {len(witnesses)} shortest witnesses")
 
 
 def build(tmp):
@@ -85,6 +131,7 @@ def verify(tmp, replay, steps=False, scenario=None):
     else:
         if not steps:
             prove(tmp)
+            check_waves(tmp)
             from conformance.check import check_actors
             check_actors(tmp, CLEVER)
         corpus = FIXTURE + b"".join(f"1 {i}\n".encode() for i in range(729))
@@ -123,12 +170,15 @@ if __name__ == "__main__":
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--actors", action="store_true", help="verify the general distributed actor runtime")
     actions.add_argument("--actor-scenario", help="replay one virtual actor tape")
+    actions.add_argument("--waves", action="store_true", help="verify Phase 3 virtual wave scheduling")
     actions.add_argument("--steps", action="store_true", help="run the Phase 2 baseline and corpus")
     actions.add_argument("--scenario", help="show a named virtual host trace")
     actions.add_argument("--replay", nargs=2, metavar=("PROFILE", "SEED"))
     with tempfile.TemporaryDirectory(prefix="ns3-dst-") as path:
         args = parser.parse_args()
-        if args.actors or args.actor_scenario:
+        if args.waves:
+            check_waves(Path(path))
+        elif args.actors or args.actor_scenario:
             from conformance.check import check_actors
             check_actors(Path(path), CLEVER, args.actor_scenario)
         else:

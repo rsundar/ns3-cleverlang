@@ -1,0 +1,158 @@
+package waves
+
+const EXCHANGING: U64 = 5u64
+const ACCEPTED: U64 = 1u64
+const DUPLICATE: U64 = 2u64
+const REJECTED: U64 = 3u64
+
+// A sparse, directed link per nonempty (source,destination) batch. The
+// immutable outbox is sender storage, bounded by the run registration budget.
+// Each link has one data slot and one independent control slot. A receipt
+// travels in reverse only after the manifest has vacated the control slot.
+data Route(val src: U64, val dst: U64, val outbox: Buf<Child>,
+           val issued: U64, val received: U64, val dataSlot: Envelope,
+           val control: Envelope, val expected: U64, val acknowledged: Bool)
+
+fun enqueueChild(s: &mut Cluster, src: U64, dst: U64, child: Child) {
+  var lane = s.links.len
+  for (i in 0u64 until s.links.len) {
+    if (s.links[i].src == src && s.links[i].dst == dst) { lane = i; break }
+  }
+  if (lane == s.links.len) {
+    s.links.push(Route(src,dst,Buf<Child>(),0u64,0u64,noEnvelope(),noEnvelope(),0u64,false))
+  }
+  s.links[lane].outbox.push(child)
+  s.emissions = s.emissions + 1u64
+}
+
+// A sealed worker with no outgoing routes reports an empty manifest. The
+// coordinator now knows which acknowledgements to wait for, never a timeout.
+fun beginTransfers(s: &mut Cluster): Bool {
+  if (s.phase != RUNNING) { return false }
+  for (i in 0u64 until s.workers.len) {
+    if (!s.workers[i].sealed) { return false }
+  }
+  s.phase = EXCHANGING
+  true
+}
+
+fun sameSession(runId: U64, epoch: U64, round: U64, r: U64, e: U64, wave: U64): Bool =
+  runId == r && epoch == e && round == wave
+
+fun completeBatch(expected: U64, received: U64): Bool =
+  expected != 0u64 && expected == received
+
+fun nextRecord(seq: U64, received: U64, limit: U64): Bool =
+  received < limit && seq == received + 1u64
+
+fun readyToSend(r: &Route, kind: U64): Bool {
+  if (r.acknowledged) { return false }
+  if (kind == RECORD) { return r.dataSlot.kind == 0u64 && r.issued < r.outbox.len }
+  if (r.control.kind != 0u64) { return false }
+  if (kind == MANIFEST) { return r.expected == 0u64 }
+  kind == RECEIPT && completeBatch(r.expected,r.received)
+}
+
+fun sendTransfer(s: &mut Cluster, lane: U64, kind: U64): Bool {
+  if (s.phase != EXCHANGING || lane >= s.links.len || !readyToSend(s.links[lane],kind)) { return false }
+  val src = s.links[lane].src
+  val dst = s.links[lane].dst
+  if (kind == RECORD) {
+    val i = s.links[lane].issued
+    val child = s.links[lane].outbox[i]
+    s.links[lane].dataSlot = Envelope(kind,s.runId,s.epoch,s.round,src,dst,i + 1u64,child)
+    s.links[lane].issued = i + 1u64
+  } else {
+    val count = s.links[lane].outbox.len
+    val ack = kind == RECEIPT
+    s.links[lane].control = Envelope(kind,s.runId,s.epoch,s.round,
+      if (ack) { dst } else { src },if (ack) { src } else { dst },count,noChild())
+  }
+  true
+}
+
+fun peekTransfer(s: &Cluster, lane: U64, kind: U64): Envelope {
+  if (s.phase != EXCHANGING || lane >= s.links.len) { return noEnvelope() }
+  if (kind == RECORD) { return s.links[lane].dataSlot }
+  if (s.links[lane].control.kind == kind) { return s.links[lane].control }
+  noEnvelope()
+}
+
+// A delivery must match the outstanding immutable packet, or a previously
+// delivered identity with the same content. A replay never spends a credit.
+private fun classify(r: &Route, m: &Envelope): U64 {
+  val ack = m.kind == RECEIPT
+  if (m.src != (if (ack) { r.dst } else { r.src }) ||
+      m.dst != (if (ack) { r.src } else { r.dst }) || m.sequence == 0u64) { return REJECTED }
+  if (m.kind == RECORD) {
+    if (m.sequence <= r.received) {
+      return if (r.outbox[m.sequence - 1u64] == m.child) { DUPLICATE } else { REJECTED }
+    }
+    if (m != r.dataSlot || !nextRecord(m.sequence,r.received,r.issued)) { return REJECTED }
+  } else {
+    if (m.sequence != r.outbox.len || m.child != noChild()) { return REJECTED }
+    if (m.kind == MANIFEST && r.expected != 0u64) { return DUPLICATE }
+    if (ack && r.acknowledged) { return DUPLICATE }
+    if (m != r.control || (ack && !completeBatch(r.expected,r.received))) { return REJECTED }
+  }
+  ACCEPTED
+}
+
+// Keep only validated deliveries in the destination staging buffer. Rank by
+// parent and callback-local ordinal, never by route or delivery order.
+private fun stage(s: &mut Cluster, child: Child) {
+  var pos = s.staged.len
+  s.staged.push(child)
+  while (pos > 0u64) decreases (pos) {
+    val prior = s.staged[pos - 1u64]
+    if (!precedesChild(child.parent,child.ordinal,prior.parent,prior.ordinal)) { break }
+    s.staged[pos] = prior
+    pos = pos - 1u64
+  }
+  s.staged[pos] = child
+}
+
+fun receiveTransfer(s: &mut Cluster, lane: U64, m: Envelope): U64 {
+  if (s.phase != EXCHANGING || lane >= s.links.len || m.kind < RECORD || m.kind > RECEIPT ||
+      !sameSession(s.runId,s.epoch,s.round,m.runId,m.epoch,m.round)) { return REJECTED }
+  val status = classify(s.links[lane],m)
+  if (status != ACCEPTED) { return status }
+  if (m.kind == RECORD) {
+    stage(s,m.child)
+    s.links[lane].received = m.sequence
+    s.links[lane].dataSlot = noEnvelope()
+  } else {
+    if (m.kind == MANIFEST) { s.links[lane].expected = m.sequence }
+    else { s.links[lane].acknowledged = true }
+    s.links[lane].control = noEnvelope()
+  }
+  ACCEPTED
+}
+
+fun deliverTransfer(s: &mut Cluster, lane: U64, kind: U64): Bool {
+  val m = peekTransfer(s,lane,kind)
+  receiveTransfer(s,lane,m) == ACCEPTED
+}
+
+// Deterministic convenience schedule. Other hosts drive the same send and
+// receive actions individually, including through a serialized adapter.
+fun exchangeWave(s: &mut Cluster, reverse: Bool): Bool {
+  var direct = directBus()
+  exchangeUsing(s,reverse,direct)
+}
+
+fun exchangeUsing(s: &mut Cluster, reverse: Bool, bus: &mut ActorBus): Bool {
+  if (!bus.direct && bus.peers.len != s.workers.len) { return false }
+  if (!beginTransfers(s)) { return false }
+  for (i in 0u64 until s.links.len) {
+    val lane = if (reverse) { s.links.len - 1u64 - i } else { i }
+    if (!sendTransfer(s,lane,MANIFEST)) { return false }
+    if (!reverse && !pumpTransfer(s,bus,lane,MANIFEST)) { return false }
+    for (j in 0u64 until s.links[lane].outbox.len) {
+      if (!sendTransfer(s,lane,RECORD) || !pumpTransfer(s,bus,lane,RECORD)) { return false }
+    }
+    if (reverse && !pumpTransfer(s,bus,lane,MANIFEST)) { return false }
+    if (!sendTransfer(s,lane,RECEIPT) || !pumpTransfer(s,bus,lane,RECEIPT)) { return false }
+  }
+  commitWave(s)
+}

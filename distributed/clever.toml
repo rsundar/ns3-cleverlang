@@ -1,0 +1,7 @@
+[package]
+name = "waves"
+
+[deps]
+eventruntime = { path = "../runtime" }
+ns3events = { path = ".." }
+actors = { path = "../actors" }
