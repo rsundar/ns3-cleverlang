@@ -1,0 +1,77 @@
+package ingresstest
+import ingress.*
+
+// Shadow happens-before histories. One distinct bit per locked call (at
+// most 31). No order is inferred from the trace itself or from the bell.
+data Cell(val reads: U64, val writes: U64)
+fun conflict(cells: &mut Buf<Cell>, index: U64, write: Bool, seen: U64, stamp: U64): Bool {
+  val old = cells[index]
+  val required = if (write) { old.writes | old.reads } else { old.writes }
+  if ((seen & required) != required) { return true }
+  if (write) { cells[index] = Cell(old.reads,old.writes | stamp) }
+  else { cells[index] = Cell(old.reads | stamp,old.writes) }
+  false
+}
+
+// Metadata locations are head, count, closed and registration. A complete
+// payload is one location because all five words have the same lock extent.
+// 1 omits acquire, 2 omits release, 3 publishes after unlock, 4 copies after
+// unlock. The latter two omit only the payload event from the release set.
+fun races(tape: &Bytes, row: &Bytes, fault: U64): Bool {
+  val cap = tape[0u64].toU64()
+  var cells = Buf<Cell>()
+  for (i in 0u64 until cap + 4u64) { cells.push(Cell(0u64,0u64)) }
+  var local = Buf<U64>()
+  for (i in 0u64 until 5u64) { local.push(0u64) }
+  var closer = 2u64
+  var released = 0u64
+  var head = 0u64
+  var used = 0u64
+  var stamp = 1u64
+  for (i in 1u64 until 32u64) {
+    val op = tape[i].toU64()
+    if (op == 0u64) { break }
+    if (op <= 7u64) {
+      val result = row[i - 1u64].toU64()
+      val id = if (op <= 2u64) { 0u64 } else if (op <= 4u64) { 1u64 }
+        else if (op == 5u64) { closer } else { 4u64 }
+      val known = if (fault == 1u64) { local[id] } else { local[id] | released }
+      val put = op <= 4u64 && (result == POSTED || result == NOTIFY)
+      val get = result > 8u64
+      val seal = op == 5u64
+      if (conflict(cells,2u64,seal,known,stamp) ||
+          (!seal && conflict(cells,1u64,put || get,known,stamp)) ||
+          ((put || get) && conflict(cells,0u64,get,known,stamp)) ||
+          ((seal || op <= 4u64 || result == PARKED) &&
+           conflict(cells,3u64,put || seal || result == PARKED,known,stamp))) { return true }
+      var published = known | stamp
+      if (put || get) {
+        val slot = if (put) { (head + used) % cap } else { head }
+        if (conflict(cells,4u64 + slot,put,known,stamp * 2u64)) { return true }
+        if (!((put && fault == 3u64) || (get && fault == 4u64))) {
+          published = published | (stamp * 2u64)
+        }
+        if (put) { used = used + 1u64 }
+        else { used = used - 1u64; head = (head + 1u64) % cap }
+      }
+      if (seal) { closer = closer + 1u64 }
+      if (fault != 2u64) { released = published }
+      local[id] = published | (stamp * 2u64)
+      stamp = stamp * 4u64
+    }
+  }
+  false
+}
+
+test "publication and slot reuse need both lock edges around the entire copy" {
+  var tape = Bytes.zeros(32u64)
+  var row = Bytes.zeros(37u64)
+  tape[0u64] = 1u8
+  tape[1u64] = 1u8
+  tape[2u64] = 6u8
+  tape[3u64] = 3u8
+  row[0u64] = 1u8
+  row[1u64] = 9u8
+  row[2u64] = 1u8
+  for (fault in 0u64 until 5u64) { check(races(tape,row,fault) == (fault != 0u64)) }
+}

@@ -61,6 +61,7 @@ The reference contracts are [signals and process monitors](https://www.erlang.or
 | Start with | What to look for |
 |---|---|
 | [actors/README.md](actors/README.md) and [actors/clever.toml](actors/clever.toml) | Local example, setup, limits and the standalone package. Import `actors.*` with a path dependency. |
+| [actors/ingress/src/ingress.clvr](actors/ingress/src/ingress.clvr) | An optional multi-producer ring accepts mail and ticks. The owner registers under the queue lock and sleeps on a persistent token. See [verification and constraints](actors/ingress/README.md). |
 | [actors/src/node.clvr](actors/src/node.clvr) | `Node` owns all actor tables. Follow `spawnActor`, `arm`, `send` and `step` first. Then read `monitor`, `stopActor`, `acceptFrame` and `disconnect`. |
 | [actors/src/rules.clvr](actors/src/rules.clvr) | Pure decisions for scheduling, credit limits, routing, settlement and transfer progress. The kernel laws use these same functions. |
 | [actors/src/wire.clvr](actors/src/wire.clvr) | `encodeFrame` and `decodeFrame` translate one fixed-size frame. `pushWord` and `readWord` are also used for binary test tapes. |
@@ -200,6 +201,7 @@ Run from the repository root on a POSIX host with CleverLang 0.2.3, Clang, Pytho
 
 ```sh
 python3 -B actors/verify.py --scenario withdraw
+python3 -B actors/verify.py --ingress
 python3 -B actors/verify.py --beam  # optional, requires erl and erlc
 python3 -B tests/dst/verify.py --actor-scenario cut
 python3 -B tests/dst/verify.py --actors
@@ -233,6 +235,7 @@ flowchart TD
 
 See the [verification matrix](actors/verification.md) for the 69 runtime functions, 69 kernel claims, executable witnesses and limits. The [refinement checks](actors/conformance/refinement.py) compare exact per-PID mail, wait state, registrations, links and encoded frames. They also check monitor transitions against the kernel-verified reference model.
 
+- [Concurrent ingress](actors/ingress/README.md) adds 16 kernel laws and exhausts 31,894 bounded transitions. It also tests real executor threads under ThreadSanitizer. The owner remains the only task that mutates the node.
 - [Seven graphs](actors/conformance/graph.py) cover 4,394 states and 12,351 attempted transitions across FIFO delivery, crossed cancellations, independent disconnects, receive filters, withdrawal and a cyclic scheduler. Every one of the monitor model’s 29 state-changing edges has a replay witness.
 - [Native campaigns](actors/conformance/check.py) check 12,660 schedules and 203,225 steps under normal execution, Python interpreter contention and AddressSanitizer. [Nineteen compiled mutations](actors/conformance/mutations.py) must each produce a specific replay mismatch.
 - [Boundary checks](actors/conformance/boundaries.clvr), [147 socket pairs](actors/conformance/sockets.clvr) and a [two-process TCP exchange](actors/conformance/peer.clvr) cover exhaustion, partial frames, blocked admission, EOF and 64 request/reply pairs. Real multi-host failures and arbitrary application progress remain outside this scope.
@@ -245,7 +248,7 @@ The [serial model](acceptance/dst/model.clvr) supplies callback order to `check_
 
 ## Handoff
 
-1. **Choose one open checklist row.** For scheduling (P02), start with [the owner protocol](actors/integration.md#parking-a-host) and reproduce the three lost wakeups in a real host before adding multiple workers. Keep node mutation single-owner.
+1. **Choose one open checklist row.** For scheduling (P02), start with [the owner protocol](actors/integration.md#parking-a-host) and extend the ingress model to cover notification recovery before introducing task cancellation. Keep node mutation single-owner.
 2. **Write the distinguishing trace first.** Add the reference transition to [oracle.py](actors/conformance/oracle.py), a named schedule to [check.py](actors/conformance/check.py) and the corresponding operation to [runner.clvr](actors/conformance/runner.clvr). Extend [graph.py](actors/conformance/graph.py) only with explicit bounds and a progress argument.
 3. **Change the smallest production surface.** Keep owner state in [node.clvr](actors/src/node.clvr). If bytes change, version [wire.clvr](actors/src/wire.clvr) and test both the old-version rejection and fragmented live delivery. Preserve pending offsets in [transport.clvr](actors/src/transport.clvr).
 4. **Close the evidence gap.** Add a law for a local invariant or a focused native witness, a negative control where practical, then run the relevant commands above. Update the checklist, counts, [verification matrix](actors/verification.md) and [API guide](actors/README.md) together. Keep the event engine independent until the distribution protocol supplies safe simulation grants.

@@ -1,0 +1,112 @@
+package ingress
+import actors.*
+
+const POSTED: U64 = 1u64
+const FULL: U64 = 2u64
+const SEALED: U64 = 3u64
+const VACANT: U64 = 4u64
+const NOTIFY: U64 = 5u64
+const PARKED: U64 = 6u64
+
+const MAIL: U64 = 1u64
+const TICK: U64 = 2u64
+const MAX_SLOTS: U64 = 65536u64
+
+data Post(val kind: U64, val src: U64, val dst: U64, val tag: U64, val value: U64)
+fun mail(src: U64, dst: U64, tag: U64, value: U64): Post = Post(MAIL, src, dst, tag, value)
+fun tickPost(time: U64): Post = Post(TICK, 0u64, 0u64, 0u64, time)
+fun blank(): Post = Post(0u64, 0u64, 0u64, 0u64, 0u64)
+
+fun capacityValid(cap: U64): Bool = cap > 0u64 && cap <= MAX_SLOTS
+fun offset(head: U64, distance: U64, cap: U64): U64 =
+  if (head + distance >= cap) { head + distance - cap } else { head + distance }
+
+fun admit(closed: Bool, used: U64, cap: U64, waiting: Bool): U64 =
+  if (closed) { SEALED } else if (used >= cap) { FULL }
+  else if (waiting) { NOTIFY } else { POSTED }
+
+fun observe(closed: Bool, used: U64, wait: Bool): U64 =
+  if (used > 0u64) { POSTED } else if (closed) { SEALED }
+  else if (wait) { PARKED } else { VACANT }
+
+fun sealing(closed: Bool, waiting: Bool): U64 =
+  if (closed) { SEALED } else if (waiting) { NOTIFY } else { POSTED }
+
+// A locked call is one linearization point. The five words of a record and
+// the count are protected together. No actor code or suspension inside.
+locked class Gate(var slots: Buf<U64>, var cap: U64, var head: U64,
+                  var used: U64, var closed: Bool, var waiting: Bool) {
+  fun offer(p: &Post): U64 {
+    val result = admit(closed, used, cap, waiting)
+    if (result == FULL || result == SEALED) { return result }
+    val at = offset(head, used, cap) * 5u64
+    slots[at] = p.kind
+    slots[at + 1u64] = p.src
+    slots[at + 2u64] = p.dst
+    slots[at + 3u64] = p.tag
+    slots[at + 4u64] = p.value
+    used = used + 1u64
+    waiting = false
+    result
+  }
+
+  fun take(out: &mut Post, wait: Bool): U64 {
+    val result = observe(closed, used, wait)
+    if (result == PARKED) { waiting = true }
+    if (result == POSTED) {
+      val at = head * 5u64
+      out = Post(slots[at], slots[at + 1u64], slots[at + 2u64],
+                 slots[at + 3u64], slots[at + 4u64])
+      head = offset(head, 1u64, cap)
+      used = used - 1u64
+    }
+    result
+  }
+
+  fun seal(): U64 {
+    val result = sealing(closed, waiting)
+    closed = true
+    waiting = false
+    result
+  }
+}
+
+data Ingress(val gate: Locked<Gate>, val bell: Channel<U64>)
+
+fun newGate(cap: U64): Locked<Gate> {
+  val size = if (capacityValid(cap)) { cap } else { 0u64 }
+  var words = Buf<U64>.withCapacity(size * 5u64)
+  for (i in 0u64 until size * 5u64) { words.push(0u64) }
+  Gate(words, size, 0u64, 0u64, size == 0u64, false).share()
+}
+
+suspend fun openIngress(cap: U64): Ingress {
+  Ingress(newGate(cap), Channel<U64>(1u64))
+}
+
+// The first publication or close after an empty registration owns exactly
+// one signal. Even a signal sent before receive remains in the channel.
+suspend fun complete(q: &Ingress, result: U64): U64 {
+  if (result == NOTIFY) { val ch = q.bell; ch.send(1u64); return POSTED }
+  result
+}
+
+suspend fun publish(q: &Ingress, p: Post): U64 = complete(q, q.gate.offer(p))
+suspend fun closeIngress(q: &Ingress): U64 = complete(q, q.gate.seal())
+
+fun pollIngress(q: &Ingress, out: &mut Post): U64 = q.gate.take(out, false)
+
+suspend fun awaitIngress(q: &Ingress, out: &mut Post): U64 {
+  val result = q.gate.take(out, true)
+  if (result != PARKED) { return result }
+  val ch = q.bell
+  ch.receive()
+  q.gate.take(out, false)
+}
+
+// Owner only. A BLOCKED result leaves the post with the caller for retry.
+fun applyPost(n: &mut Node, p: &Post): U64 {
+  if (p.kind == MAIL) { return send(n, p.src, p.dst, p.tag, p.value) }
+  if (p.kind == TICK) { return advance(n, p.value) }
+  INVALID
+}

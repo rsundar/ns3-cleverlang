@@ -2,20 +2,21 @@
 
 This standalone CleverLang package provides cooperative actors, process monitors and ordered transport. The host owns execution and time. Only the socket adapter needs the standard network capability. The optional Python and Erlang tools are verification dependencies.
 
-[Host integration](integration.md) · [Verification matrix](verification.md) · [BEAM source review](beam-review.md)
+[Concurrent ingress](ingress/README.md) · [Host integration](integration.md) · [Verification matrix](verification.md) · [BEAM source review](beam-review.md)
 
 ## First run
 
-From this directory with CleverLang 0.2.3, Clang and Python 3.9+ on a POSIX host with loopback enabled, run the following commands.
+From this directory with CleverLang 0.2.3, Clang with address, undefined behavior and thread sanitizers and Python 3.9+ on a POSIX host with loopback enabled, run the following commands.
 
 ```sh
 clever run example/consumer.clvr exchange --target c
 python3 -B verify.py --scenario withdraw
 python3 -B verify.py
+python3 -B verify.py --ingress
 python3 -B verify.py --beam
 ```
 
-The third command checks the isolated package, kernel proofs, graphs, native snapshots, socket behavior, sanitizers and mutations. The last adds a live comparison and requires `erl` and `erlc`. A cold proof run can take several minutes. Set `CLEVER` to the CLI path if necessary.
+The third command checks the isolated package, kernel proofs, graphs, native snapshots, socket behavior, sanitizers and mutations. The fourth checks only the concurrent queue. The last adds a live comparison and requires `erl` and `erlc`. A cold proof run can take several minutes. Set `CLEVER` to the CLI path if necessary.
 
 ## Embedding
 
@@ -81,7 +82,8 @@ The [verification matrix](verification.md) maps all 69 production functions to k
 
 | Evidence | Scope |
 |---|---|
-| Kernel proofs | 69 laws covering guarded arithmetic, sequence and credit conservation, receive decisions, scan progress, one concrete ordered exit and a complete single-reference monitor model. All ten legal monitor states and 29 state-changing edges have native witnesses. |
+| [Concurrent ingress](ingress/README.md) | 16 additional kernel laws, 11,688 states, 31,894 transitions, 19,950 native replays, memory checks, seeded schedules and multicore stress. |
+| Core kernel proofs | 69 laws covering guarded arithmetic, sequence and credit conservation, receive decisions, scan progress, one concrete ordered exit and a complete single-reference monitor model. All ten legal monitor states and 29 state-changing edges have native witnesses. |
 | [Finite graphs](conformance/graph.py) | Seven models with 4,394 states in total. Replay all 10,621 productive edges and 1,730 disabled or unchanged attempts. Check receive closure, withdrawal, drained terminals, control progress and bounded service for three continuously ready actors. |
 | [Native campaigns](conformance/check.py) | 12,660 schedules and 203,225 steps with exact logical snapshots, interpreter contention and AddressSanitizer. Try `cross-cancel`, `retire`, `cut-ack`, `head-block`, `turn-0` or `seed-42`. |
 | [Negative controls](conformance/mutations.py) | Nineteen compiled defects must finish normally and disagree with the expected trace. |

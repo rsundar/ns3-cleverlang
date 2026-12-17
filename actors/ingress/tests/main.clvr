@@ -1,0 +1,45 @@
+package ingresstest
+import ingress.*
+
+// One fixed-size trace per row. Record the raw outcome at every boundary.
+// Seal and destructively inspect the entire remaining FIFO after each prefix.
+fun pop(q: &Ingress, wait: Bool): U64 {
+  var p = blank()
+  val result = q.gate.take(p, wait)
+  if (result != POSTED) { return result }
+  if (p.src < 1u64 || p.src > 4u64 || !intact(p,p.src,100u64 + p.src)) { return 255u64 }
+  8u64 + p.src
+}
+
+suspend fun main(io: Io) {
+  var tape = Bytes.zeros(32u64)
+  while (io.inp.read(tape) == 32u64) {
+    if (tape[0u64] == 0u8) {
+      if (stress()) { io.out.println(b"passed") }
+      return
+    }
+    val q = openIngress(tape[0u64].toU64())
+    var row = Bytes.zeros(37u64)
+    var owed = 0u64
+    for (i in 1u64 until 32u64) {
+      val op = tape[i].toU64()
+      if (op == 0u64) { break }
+      var r = 0u64
+      if (op <= 4u64) { r = q.gate.offer(record(op, 100u64 + op)) }
+      else if (op == 5u64) { r = q.gate.seal() }
+      else if (op == 6u64 || op == 7u64) { r = pop(q,op == 6u64) }
+      else if (op == 8u64) { r = complete(q, owed); owed = 0u64 }
+      else if (op == 9u64) { val bell = q.bell; r = bell.receive() }
+      if (r == NOTIFY) { owed = r }
+      row[i - 1u64] = r.truncU8()
+    }
+    if (races(tape,row,0u64)) { row[0u64] = 255u8 }
+    row[31u64] = q.gate.seal().truncU8()
+    for (i in 32u64 until 37u64) {
+      val r = pop(q,false)
+      row[i] = r.truncU8()
+      if (r == SEALED) { break }
+    }
+    io.out.write(row)
+  }
+}

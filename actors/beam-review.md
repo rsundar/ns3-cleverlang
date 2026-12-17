@@ -1,6 +1,6 @@
 # BEAM review for the CleverLang actor runtime
 
-**Decision.** Keep the owner-driven actor library as a deterministic execution model. A language host can adopt its receive, monitoring and transport contracts now. A general-purpose parallel VM still needs scheduling, isolated execution, a wakeup protocol and resource management. The highest-risk shortcut would be to let several workers call `step` on shared node state.
+**Decision.** Keep the owner-driven actor library as a deterministic execution model. A language host can adopt its receive, monitoring and transport contracts now. A general-purpose parallel VM still needs scheduling, isolated execution, scheduler-wide wakeups and resource management. The [bounded ingress queue](ingress/README.md) wakes one owner. The highest-risk shortcut would be to let several workers call `step` on shared node state.
 
 The comparison uses [Erlang/OTP 29.2 at 4a11817](https://github.com/erlang/otp/tree/4a11817e5a5d17296c59884a4639e6e81ea56da3). The reference build used ERTS 17.1.3 on arm64 with the interpreter. Read the [process contract](https://www.erlang.org/doc/system/ref_man_processes.html), [receive expressions](https://www.erlang.org/doc/system/expressions.html#receive) and [monitor BIFs](https://www.erlang.org/doc/apps/erts/erlang.html#demonitor/2) separately from implementation choices. The public guarantees define what a caller can rely on. Internal state names below describe this particular commit.
 
@@ -64,7 +64,7 @@ Names omit the family prefix. Rows group related declarations. Each entry maps o
 | process | IN_PRQ_MAX IN_PRQ_HIGH IN_PRQ_NORMAL IN_PRQ_LOW IN_RUNQ PROXY | No native run queues or priority proxies. Keep the cursor as the deterministic reference. |
 | process | ACTIVE RUNNING SUSPENDED | Host owns execution. A wait and readiness are distinct. Suspension needs a separate state. |
 | process | FREE EXITING | Exit is a single transition with a permanent tombstone. |
-| process | MSG_SIG_IN_Q NMSG_SIG_IN_Q SIG_Q | Wire admission and visible mail are distinct. No parallel ingress. |
+| process | MSG_SIG_IN_Q NMSG_SIG_IN_Q SIG_Q | Wire admission and visible mail are distinct. Concurrent mail and tick ingress feeds one owner. Wire decoding stays owner-local. |
 | process | SYS_TASKS ACTIVE_SYS RUNNING_SYS DELAYED_SYS | No scheduler-managed system work. Keep control processing independent of user turns. |
 | process | OFF_HEAP_MSGQ GC | Shared fixed-record buffers. No per-process heap or collection mode. |
 | process | DIRTY_CPU_PROC DIRTY_IO_PROC DIRTY_ACTIVE_SYS DIRTY_RUNNING DIRTY_RUNNING_SYS | No dirty worker pools. Long handler execution remains a host concern. |

@@ -285,7 +285,9 @@ def check_actors(tmp, clever, name=None, beam=False):
 
     base = Path("conformance")
     if not name:
+        from ingress.verify import verify_ingress
         check_parking()
+        verify_ingress(tmp, clever)
         consumer = Path("example/consumer.clvr")
         result = subprocess.check_output([clever, "run", consumer, "exchange", "--target", "c"],
                                          cwd=root, timeout=60, text=True)

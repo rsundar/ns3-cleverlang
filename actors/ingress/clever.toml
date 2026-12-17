@@ -1,0 +1,5 @@
+[package]
+name = "ingress"
+
+[deps]
+actors = { path = ".." }

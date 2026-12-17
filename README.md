@@ -2,7 +2,7 @@
 
 A CleverLang rewrite of the ns-3 event engine with a native pthread runtime.
 
-The independent [distributed actor runtime](actors/README.md) implements a subset of BEAM messaging semantics in CleverLang. Run `python3 -B actors/verify.py` for its proofs, deterministic interleavings and two-process TCP test. The full DST command also replays the serial callback corpus through actor mailboxes.
+The independent [distributed actor runtime](actors/README.md) implements a subset of BEAM messaging semantics in CleverLang. Run `python3 -B actors/verify.py` for its proofs, deterministic interleavings and two-process TCP test. Run `python3 -B actors/verify.py --ingress` to isolate the [concurrent owner queue and wakeup tests](actors/ingress/README.md). The full DST command also replays the serial callback corpus through actor mailboxes.
 
 [Runtime architecture and BEAM checklist](architecture.md) · [Standalone integration](actors/integration.md) · [BEAM source review](actors/beam-review.md) · [Actor verification matrix](actors/verification.md) · [Agent handoff](architecture.md#handoff)
 

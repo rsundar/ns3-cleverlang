@@ -1,0 +1,6 @@
+[package]
+name = "ingresstest"
+
+[deps]
+ingress = { path = ".." }
+actors = { path = "../.." }

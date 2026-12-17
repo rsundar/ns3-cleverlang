@@ -1,0 +1,105 @@
+package ingresstest
+import ingress.*
+
+// The gate stores waiting only in ARMED. OWED belongs to one caller between
+// unlock and send. SENT includes channel handoff to an already sleeping owner.
+// RECHECK is the interval between receive and the second locked take.
+const ACTIVE: U8 = 0u8
+const ARMED: U8 = 1u8
+const OWED: U8 = 2u8
+const SENT: U8 = 3u8
+const RECHECK: U8 = 4u8
+const DONE: U8 = 5u8
+
+fun valid(c: U64, n: U64, shut: Bool, phase: U8): Bool =
+  capacityValid(c) && n <= c &&
+  (phase == ACTIVE || (phase == ARMED && !shut && n == 0u64) ||
+   (phase >= OWED && phase <= RECHECK && (n > 0u64 || shut)) ||
+   (phase == DONE && shut && n == 0u64))
+
+fun claim(phase: U8, result: U64): U8 = if (result == NOTIFY) { OWED } else { phase }
+fun added(n: U64, result: U64): U64 =
+  if (result == POSTED || result == NOTIFY) { n +% 1u64 } else { n }
+fun taken(n: U64, result: U64): U64 = if (result == POSTED) { n -% 1u64 } else { n }
+fun ownerPhase(result: U64): U8 =
+  if (result == PARKED) { ARMED } else if (result == SEALED) { DONE } else { ACTIVE }
+
+law initial(c: U64):
+  !capacityValid(c) || valid(c, 0u64, false, ACTIVE)
+  proof by bv
+
+law exact_admission(c: U64, n: U64, shut: Bool, w: Bool):
+  (admit(shut,n,c,w) == SEALED) == shut &&
+  (admit(shut,n,c,w) == FULL) == (!shut && n >= c) &&
+  (admit(shut,n,c,w) == NOTIFY) == (!shut && n < c && w) &&
+  (admit(shut,n,c,w) == POSTED) == (!shut && n < c && !w)
+  proof by bv
+
+law offer_preserves(c: U64, n: U64, shut: Bool, p: U8):
+  !valid(c,n,shut,p) ||
+  valid(c,added(n,admit(shut,n,c,p == ARMED)),shut,claim(p,admit(shut,n,c,p == ARMED)))
+  proof by bv
+
+law close_preserves(c: U64, n: U64, shut: Bool, p: U8):
+  !valid(c,n,shut,p) ||
+  (valid(c,n,true,claim(p,sealing(shut,p == ARMED))) &&
+   (sealing(shut,p == ARMED) == SEALED) == shut &&
+   (sealing(shut,p == ARMED) == NOTIFY) == (p == ARMED))
+  proof by bv
+
+law unique_claim(c: U64, n: U64, shut: Bool, p: U8):
+  !valid(c,n,shut,p) ||
+  ((admit(shut,n,c,p == ARMED) == NOTIFY) == (p == ARMED) &&
+   (sealing(shut,p == ARMED) == NOTIFY) == (p == ARMED))
+  proof by bv
+
+law take_preserves(c: U64, n: U64, shut: Bool, wait: Bool):
+  !valid(c,n,shut,ACTIVE) ||
+  valid(c,taken(n,observe(shut,n,wait)),shut,ownerPhase(observe(shut,n,wait)))
+  proof by bv
+
+law signal_preserves(c: U64, n: U64, shut: Bool):
+  !valid(c,n,shut,OWED) || valid(c,n,shut,SENT)
+  proof by bv
+
+law receive_preserves(c: U64, n: U64, shut: Bool):
+  !valid(c,n,shut,SENT) || valid(c,n,shut,RECHECK)
+  proof by bv
+
+law wake_has_cause(c: U64, n: U64, shut: Bool):
+  !valid(c,n,shut,RECHECK) ||
+  ((observe(shut,n,false) == POSTED || observe(shut,n,false) == SEALED) &&
+   valid(c,taken(n,observe(shut,n,false)),shut,ownerPhase(observe(shut,n,false))))
+  proof by bv
+
+law drain_before_stop(n: U64, wait: Bool):
+  (observe(true,n,wait) == SEALED) == (n == 0u64) &&
+  (n == 0u64 || (observe(true,n,wait) == POSTED && taken(n,observe(true,n,wait)) < n))
+  proof by bv
+
+law register_only_if_empty(shut: Bool, n: U64, wait: Bool):
+  (observe(shut,n,wait) == PARKED) == (!shut && n == 0u64 && wait) &&
+  (observe(shut,n,wait) == VACANT) == (!shut && n == 0u64 && !wait) &&
+  (observe(shut,n,wait) == POSTED) == (n > 0u64)
+  proof by bv
+
+law slot_bound(h: U64, d: U64, c: U64):
+  !capacityValid(c) || h >= c || d >= c || offset(h,d,c) < c
+  proof by bv
+
+law payload_bound(i: U64, c: U64):
+  !capacityValid(c) || i >= c || i *% 5u64 +% 4u64 < c *% 5u64
+  proof by bv
+
+law no_overwrite(h: U64, i: U64, n: U64, c: U64):
+  !capacityValid(c) || h >= c || n >= c || i >= n || offset(h,i,c) != offset(h,n,c)
+  proof by bv
+
+law head_advance(h: U64, c: U64):
+  !capacityValid(c) || h >= c || (offset(h,0u64,c) == h && offset(h,1u64,c) < c)
+  proof by bv
+
+law fifo_shift(h: U64, i: U64, c: U64):
+  !capacityValid(c) || h >= c || i >= c || i == 0u64 ||
+   offset(offset(h,1u64,c),i -% 1u64,c) == offset(h,i,c)
+  proof by bv

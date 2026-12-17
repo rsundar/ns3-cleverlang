@@ -1,6 +1,6 @@
 # Embedding the actor package
 
-Copy this directory as a unit. The deployable library consists of [clever.toml](clever.toml) and [src](src). Nothing in production imports test code, Erlang, Python, a simulator or a particular event loop. Keep [conformance](conformance), [example](example), [verify.py](verify.py) and the Markdown files for development. [otp_audit.py](otp_audit.py) checks the optional upstream comparison. The package has no dependency on a specific parent path.
+Copy this directory as a unit. The deployable library consists of [clever.toml](clever.toml) and [src](src). Nothing in production imports test code, Erlang, Python, a simulator or a particular event loop. For concurrent submission, also retain [ingress](ingress/README.md) as a nested package. Keep [conformance](conformance), [example](example), [verify.py](verify.py) and the Markdown files for development. [otp_audit.py](otp_audit.py) checks the optional upstream comparison. The package has no dependency on a specific parent path.
 
 ## Host boundary
 
@@ -62,30 +62,26 @@ See the [function-level evidence](verification.md) for exact bounds and the [OTP
 
 ## Parking a host
 
-One owner is safe only when other workers publish through a separate ingress mechanism. No producer may mutate an actor, a node or a stream. A future threaded host needs the following ordering.
+Use the optional [concurrent ingress package](ingress/README.md) for mail and logical clock ticks. Other workers share the handle and leave the actor node and streams private to their owner.
 
 ```mermaid
-stateDiagram-v2
-    [*] --> Poll
-    Poll --> Poll: consume pending work
-    Poll --> Register: empty
-    Register --> Recheck: arm persistent notification
-    Recheck --> Poll: work present
-    Recheck --> Park: still empty
-    Park --> Poll: notification already pending
-    Park --> Sleep: atomically wait if no token
-    Sleep --> Poll: token or deadline
+flowchart LR
+    P[Producer tasks] -->|publish or closeIngress| G[Locked FIFO]
+    G -->|claim one wake| B[Buffered channel]
+    B -->|resume| O[Owner task]
+    O -->|pollIngress or awaitIngress| G
+    O -->|applyPost| N[Private Node]
 ```
 
-Publish work before signalling. Subscribe before rechecking. A notification that arrives between a recheck and sleep must be retained. A pulse with no stored readiness can be lost. Consume the wake and recheck all input sources. Coalescing wakes is safe only if the consumer drains or rechecks pending work.
+The locked take combines the empty check and registration. A producer copies a record or seals the gate before signalling. A wake survives the gap between registration and suspension. The owner consumes it before taking again. Close allows queued records to drain. Keep a BLOCKED record for retry. Only park when no local work remains and the host has arranged a wake for any pending deadline or I/O.
 
-[parking.py](conformance/parking.py) closes the finite graph for a single owner and two producers with two publications each. Publication and signalling are separate actions. It checks conservation, disjoint pending and consumed sets, a unique drained terminal and absence of cycles. Three mutations produce dead ends. For example, without a recheck, the owner observes empty, producers publish and signal before registration, then the owner subscribes and sleeps with pending work. The model has no timeout rescue. It assumes atomic, sequentially consistent actions and a persistent token. It does not implement a queue or prove a weak-memory algorithm.
+[parking.py](conformance/parking.py) retains the original split-registration model and three counterexamples. The [production protocol checks](ingress/README.md#verification) cover atomic registration, delayed notifications, concurrent close, slot reuse and the same three failure windows. The lock and channel provide synchronization. A notifier must live long enough to finish sending.
 
 ## Gates before integration into a parallel language runtime
 
 | Proposed change | State and counterexample required before adoption |
 |---|---|
-| Cross-thread ingress | Transfer ownership once, prove publication visibility and safe slot reuse, force the three parking failures against the native host, and run race detection during shutdown. |
+| Cancellable ingress | Transfer or recover an outstanding notification when the claiming task terminates after unlocking and before sending. |
 | Preemption or migration | Ready, claimed, running, yielded and exiting states need one execution owner and a generation. Test a stale worker resuming after migration and an exit racing a requeue. |
 | Nontrivial payloads | Pick copy, move or immutable sharing before exposing the type. Account for payload bytes through partial transmission, refused admission, selective erase and disconnect. |
 | PID reuse and recovery | Include incarnation in each address and frame. Race delayed messages and terminal replies from an old session against a new actor in the same slot. |

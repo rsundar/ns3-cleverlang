@@ -1,0 +1,214 @@
+package ingresstest
+import actors.*
+import ingress.*
+
+// FULL does not advance a sender's sequence. The consumer sees every accepted
+// index once, regardless of the relative speeds of the four producers.
+fun record(id: U64, seq: U64): Post = mail(id, id + 40u64, 17u64 + seq, seq)
+fun intact(p: &Post, id: U64, seq: U64): Bool =
+  p.kind == MAIL && p.src == id && p.dst == id + 40u64 && p.tag == 17u64 + seq && p.value == seq
+
+suspend fun produce(q: &Ingress, id: U64, n: U64): U64 {
+  var accepted = 0u64
+  var stopped = false
+  for (i in 0u64 until n) {
+    val r = publish(q, record(id, accepted))
+    if (r == SEALED) { stopped = true }
+    else if (stopped || (r != FULL && r != POSTED)) { return 65535u64 }
+    else if (r == POSTED) { accepted = accepted + 1u64 }
+  }
+  accepted
+}
+
+fun packCounts(a: U64, b: U64, c: U64, d: U64): U64 =
+  a + 65536u64 * (b + 65536u64 * (c + 65536u64 * d))
+
+suspend fun writers(q: &Ingress, n: U64, early: Bool): U64 {
+  scope {
+    val a = spawn { produce(q, 1u64, n) }
+    val b = spawn { produce(q, 2u64, n) }
+    val c = spawn { produce(q, 3u64, n) }
+    val d = spawn { produce(q, 4u64, n) }
+    var first = 0u64
+    var second = 0u64
+    if (early) {
+      scope {
+        val one = spawn { closeIngress(q) }
+        val two = spawn { closeIngress(q) }
+        first = one.await()
+        second = two.await()
+      }
+    }
+    val counts = packCounts(a.await(), b.await(), c.await(), d.await())
+    if (!early) {
+      first = closeIngress(q)
+      second = closeIngress(q)
+    }
+    if ((first == POSTED && second == SEALED) ||
+        (first == SEALED && second == POSTED)) { counts } else { NEVER }
+  }
+}
+
+export suspend fun race(cap: U64, n: U64, early: U64): U64 {
+  if (n == 0u64 || n >= 65535u64 || !capacityValid(cap)) { return 0u64 }
+  val q = openIngress(cap)
+  var seen = Buf<U64>()
+  for (i in 0u64 until 5u64) { seen.push(0u64) }
+  scope {
+    val group = spawn { writers(q, n, early != 0u64) }
+    var p = blank()
+    var good = true
+    var r = awaitIngress(q, p)
+    while (r == POSTED) {
+      if (p.src == 0u64 || p.src > 4u64) { good = false }
+      else {
+        val index = seen[p.src]
+        if (index >= n || !intact(p, p.src, index)) { good = false }
+        else { seen[p.src] = index + 1u64 }
+      }
+      r = awaitIngress(q, p)
+    }
+    val counts = group.await()
+    val got = packCounts(seen[1u64], seen[2u64], seen[3u64], seen[4u64])
+    if (good && r == SEALED && got == counts && (early != 0u64 || got > 0u64)) { 1u64 } else { 0u64 }
+  }
+}
+
+// Force the interleavings that a single threaded event loop cannot see.
+// A second writer and a closer finish while the original notifier is paused.
+export suspend fun forced(n: U64): U64 {
+  val q = openIngress(2u64)
+  var p = blank()
+  if (pollIngress(q, p) != VACANT || q.gate.take(p, true) != PARKED) { return 0u64 }
+  val ready = Channel<U64>(1u64)
+  val resume = Channel<U64>(1u64)
+  var good = true
+  scope {
+    val sender = spawn {
+      val r = q.gate.offer(record(1u64, n))
+      ready.send(r)
+      resume.receive()
+      complete(q, r)
+    }
+    if (ready.receive() != NOTIFY || publish(q, record(2u64, n)) != POSTED ||
+        publish(q, blank()) != FULL || closeIngress(q) != POSTED ||
+        closeIngress(q) != SEALED || publish(q, blank()) != SEALED) { good = false }
+    resume.send(1u64)
+    // The wake must survive even when the sender finishes before receive.
+    if (sender.await() != POSTED) { good = false }
+    val ch = q.bell
+    if (ch.receive() != 1u64 || pollIngress(q, p) != POSTED || !intact(p, 1u64, n) ||
+        awaitIngress(q, p) != POSTED || !intact(p, 2u64, n) || awaitIngress(q, p) != SEALED) { good = false }
+  }
+  val idle = openIngress(1u64)
+  if (idle.gate.take(p, true) != PARKED || closeIngress(idle) != POSTED) { return 0u64 }
+  val bell = idle.bell
+  if (bell.receive() != 1u64 || pollIngress(idle, p) != SEALED) { return 0u64 }
+  val empty = openIngress(0u64)
+  val large = openIngress(MAX_SLOTS + 1u64)
+  if (good && awaitIngress(empty, p) == SEALED && publish(large, blank()) == SEALED) { 1u64 } else { 0u64 }
+}
+
+// Force repeated slot reuse and actual suspension even with one executor thread.
+export suspend fun relay(n: U64): U64 {
+  val q = openIngress(1u64)
+  val ack = Channel<U64>(1u64)
+  var good = true
+  scope {
+    val worker = spawn {
+      var ok = true
+      for (i in 0u64 until n) {
+        if (publish(q, record(1u64, i)) != POSTED || ack.receive() != i) { ok = false }
+      }
+      closeIngress(q)
+      ok
+    }
+    var p = blank()
+    for (i in 0u64 until n) {
+      if (awaitIngress(q, p) != POSTED || !intact(p, 1u64, i)) { good = false }
+      ack.send(i)
+    }
+    if (awaitIngress(q, p) != SEALED || !worker.await()) { good = false }
+  }
+  if (good) { 1u64 } else { 0u64 }
+}
+
+export suspend fun owner(n: U64): U64 {
+  var a = node(1u64, 1u64, n, 1u64)
+  val pid = spawnActor(a)
+  val q = openIngress(3u64)
+  if (arm(a, pid, ANY, 10u64) != OK || nextWake(a) != 10u64) { return 0u64 }
+  var p = blank()
+  var good = true
+  scope {
+    spawn {
+      publish(q, mail(pid, pid, 9u64, 11u64))
+      publish(q, mail(pid, pid, 9u64, 12u64))
+      publish(q, tickPost(10u64))
+      closeIngress(q)
+    }
+    if (awaitIngress(q, p) != POSTED || applyPost(a, p) != OK ||
+        awaitIngress(q, p) != POSTED || applyPost(a, p) != BLOCKED ||
+        step(a).signal.value != 11u64 || applyPost(a, p) != OK ||
+        arm(a, pid, ANY, 10u64) != OK || step(a).signal.value != 12u64 ||
+        arm(a, pid, ANY, 10u64) != OK || awaitIngress(q, p) != POSTED ||
+        applyPost(a, p) != OK || step(a).status != TIMEOUT ||
+        applyPost(a, tickPost(9u64)) != INVALID || applyPost(a, blank()) != INVALID ||
+        awaitIngress(q, p) != SEALED) { good = false }
+  }
+  if (good) { 1u64 } else { 0u64 }
+}
+
+// Reproduce each historical parking window. Modes 1..3 deliberately violate
+// the protocol. Only the seeded deadlock detector executes those variants.
+export suspend fun windows(mode: U64): U64 {
+  var p = blank()
+  val q = openIngress(1u64)
+  val bell = q.bell
+  if (pollIngress(q,p) != VACANT || publish(q,record(1u64,0u64)) != POSTED) { return 0u64 }
+  if (mode == 1u64) { bell.receive() } // park based on the stale empty poll
+  if (awaitIngress(q,p) != POSTED || !intact(p,1u64,0u64)) { return 0u64 }
+  if (q.gate.take(p,true) != PARKED) { return 0u64 }
+  if (mode == 2u64) {
+    // Signal before the record exists. The owner spends the token, sees
+    // empty, and sleeps again. The publisher believes it already notified.
+    bell.send(1u64)
+    bell.receive()
+    if (pollIngress(q,p) != VACANT) { return 0u64 }
+    q.gate.offer(record(1u64,1u64))
+  } else {
+    val claimed = q.gate.offer(record(1u64,1u64))
+    if (claimed != NOTIFY) { return 0u64 }
+    if (mode != 3u64) { complete(q,claimed) } // pulse lost before sleep
+  }
+  bell.receive()
+  if (pollIngress(q,p) == POSTED && intact(p,1u64,1u64)) { 1u64 } else { 0u64 }
+}
+
+// The maximum supported ring wraps and reuses slot zero without touching
+// its live neighbour. An unsuccessful admission must leave the FIFO intact.
+fun boundary(): Bool {
+  val gate = newGate(MAX_SLOTS)
+  var p = blank()
+  for (i in 0u64 until MAX_SLOTS) {
+    if (gate.offer(record(1u64,i)) != POSTED) { return false }
+  }
+  if (gate.offer(blank()) != FULL || gate.take(p,false) != POSTED ||
+      !intact(p,1u64,0u64) || gate.offer(record(1u64,MAX_SLOTS)) != POSTED ||
+      gate.seal() != POSTED) { return false }
+  for (i in 1u64 until MAX_SLOTS + 1u64) {
+    if (gate.take(p,false) != POSTED || !intact(p,1u64,i)) { return false }
+  }
+  gate.take(p,false) == SEALED
+}
+
+suspend fun stress(): Bool {
+  if (!boundary()) { return false }
+  if (windows(0u64) != 1u64 || forced(17u64) != 1u64 || owner(9u64) != 1u64 ||
+      relay(10000u64) != 1u64) { return false }
+  for (i in 0u64 until 12u64) {
+    val cap = if (i % 3u64 == 2u64) { 31u64 } else { 1u64 + i % 3u64 }
+    if (race(cap,20000u64,0u64) != 1u64 || race(2u64,2000u64,1u64) != 1u64) { return false }
+  }
+  true
+}
