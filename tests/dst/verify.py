@@ -194,6 +194,7 @@ if __name__ == "__main__":
     actions.add_argument("--waves", action="store_true", help="verify Phase 3 virtual wave scheduling")
     actions.add_argument("--processes", action="store_true", help="check real loopback event processes and failure cuts")
     actions.add_argument("--process-replay", type=Path, help="rerun a recorded TCP session and compare all frames")
+    actions.add_argument("--process-profile", action="store_true", help="attribute coordinator and worker time to phases and socket operations")
     actions.add_argument("--process-bench", action="store_true", help="measure event process throughput, traffic and memory")
     actions.add_argument("--stress", action="store_true", help="compare causal graphs under faults, actor delivery and pthread execution")
     parser.add_argument("--stress-start", type=int, help="first unsigned 32-bit graph seed")
@@ -219,10 +220,11 @@ if __name__ == "__main__":
             parser.error("--stress-start, --stress-count and --stress-tsan require --stress")
         if args.fault_seed is not None and not args.faults:
             parser.error("--fault-seed requires --faults")
-        if args.processes or args.process_bench or args.process_replay:
+        if args.processes or args.process_bench or args.process_replay or args.process_profile:
             if args.record and args.record.exists():
                 parser.error("choose a new directory for --record")
-            check_processes(Path(path), CLEVER, wave_proofs, args.record, args.process_bench, args.process_replay)
+            check_processes(Path(path), CLEVER, wave_proofs, args.record, args.process_bench, args.process_replay,
+                            args.process_profile)
         elif args.stress:
             start = args.stress_start or 0
             count = 256 if args.stress_count is None else args.stress_count

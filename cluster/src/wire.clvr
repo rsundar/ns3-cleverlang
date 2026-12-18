@@ -16,13 +16,20 @@ const ASSIGNED: U64 = 16u64
 const STOP: U64 = 17u64
 const STOPPED: U64 = 18u64
 
+// Batch whole v1 frames without changing the on-wire format. Bounded
+// independently of the graph size and the peer's advertised counts.
+const BATCH_FRAMES: U64 = 32768u64 / WAVE_BYTES
+const BATCH_BYTES: U64 = WAVE_BYTES * BATCH_FRAMES
+
 data Channel(val socket: U64, val owner: U64, val run: U64, val epoch: U64,
              val chunk: U64, val timeout: U64, val trace: Bool,
-             val sent: U64, val received: U64, val blocked: U64)
+             val sent: U64, val received: U64, val blocked: U64,
+             val tx: Bytes, val rx: Bytes, val cursor: U64, val end: U64)
 data Options(val run: U64, val epoch: U64, val chunk: U64, val timeout: U64, val trace: Bool)
 
 fun channel(c: U64, id: U64, opt: Options): Channel =
-  Channel(c,id,opt.run,opt.epoch,opt.chunk,opt.timeout,opt.trace,0u64,0u64,0u64)
+  Channel(c,id,opt.run,opt.epoch,opt.chunk,opt.timeout,opt.trace,0u64,0u64,0u64,
+          Bytes(),Bytes.zeros(BATCH_BYTES),0u64,0u64)
 
 fun validOptions(o: Options): Bool =
   o.run != 0u64 && o.epoch != 0u64 && o.chunk > 0u64 && o.chunk <= WAVE_BYTES &&
@@ -83,15 +90,17 @@ private fun remaining(clock: &mut Clock, start: U64, timeout: U64): U64 {
 fun progressSize(chunk: U64, pos: U64): U64 =
   if (pos >= WAVE_BYTES) { 0u64 } else if (chunk < WAVE_BYTES-pos) { chunk } else { WAVE_BYTES-pos }
 
-fun transmit(net: &mut Net, clock: &mut Clock, out: &mut Out, ch: &mut Channel, b: &Bytes): Bool {
-  if (b.len != WAVE_BYTES) { return false }
+// Flush on a full packet buffer or before the peer must answer. A
+// partial send is never replayed. A failed channel aborts the session.
+fun flushFrames(net: &mut Net, clock: &mut Clock, out: &mut Out, ch: &mut Channel): Bool {
+  if (ch.tx.len == 0u64) { return true }
   val start = clock.now()
   var pos = 0u64
-  for (step in 0u64 until WAVE_BYTES*2u64) {
+  for (step in 0u64 until ch.tx.len*2u64) {
     val ms = remaining(clock,start,ch.timeout)
     if (ms == 0u64) { return false }
-    val n = progressSize(ch.chunk,pos)
-    val wrote = net.send(ch.socket,b.sub(pos,n))
+    val n = if (ch.chunk == WAVE_BYTES) { ch.tx.len-pos } else { progressSize(ch.chunk,pos) }
+    val wrote = net.send(ch.socket,ch.tx.sub(pos,n))
     if (wrote == netAgain) {
       ch.blocked = ch.blocked+1u64
       if (!waitSocket(net,ch.socket,2u64,ms)) { return false }
@@ -99,14 +108,17 @@ fun transmit(net: &mut Net, clock: &mut Clock, out: &mut Out, ch: &mut Channel, 
       if (wrote == 0u64 || wrote > n) { return false }
       pos = pos+wrote
       ch.sent = ch.sent+wrote
-      if (pos == WAVE_BYTES) {
+      if (pos == ch.tx.len) {
         if (ch.trace) {
           var stamp = Bytes()
           pushWord(stamp,clock.now())
           pushWord(stamp,ch.owner)
-          out.write(stamp)
-          out.write(b)
+          for (i in 0u64 until ch.tx.len/WAVE_BYTES) {
+            out.write(stamp)
+            out.write(ch.tx.sub(i*WAVE_BYTES,WAVE_BYTES))
+          }
         }
+        ch.tx.truncate(0u64)
         return true
       }
     }
@@ -114,19 +126,45 @@ fun transmit(net: &mut Net, clock: &mut Clock, out: &mut Out, ch: &mut Channel, 
   false
 }
 
+fun roomForFrame(used: U64): Bool = used <= BATCH_BYTES-WAVE_BYTES
+
+fun bufferFrame(net: &mut Net, clock: &mut Clock, out: &mut Out, ch: &mut Channel, b: &Bytes): Bool {
+  if (b.len != WAVE_BYTES || !roomForFrame(ch.tx.len)) { return false }
+  ch.tx.append(b)
+  if (ch.chunk < WAVE_BYTES || ch.tx.len == BATCH_BYTES) { return flushFrames(net,clock,out,ch) }
+  true
+}
+
+fun transmit(net: &mut Net, clock: &mut Clock, out: &mut Out, ch: &mut Channel, b: &Bytes): Bool =
+  bufferFrame(net,clock,out,ch,b) && flushFrames(net,clock,out,ch)
+
+// A read may contain a partial frame or multiple frames. Consume exactly
+// one, preserving all following bytes on this connection. Only wait for
+// bytes when the local buffer cannot satisfy the request.
 fun receive(net: &mut Net, clock: &mut Clock, ch: &mut Channel): Bytes {
+  var b = Bytes()
+  if (ch.end-ch.cursor >= WAVE_BYTES) {
+    b.append(ch.rx.sub(ch.cursor,WAVE_BYTES))
+    ch.cursor = ch.cursor+WAVE_BYTES
+    return b
+  }
   val start = clock.now()
-  var b = Bytes.zeros(WAVE_BYTES)
-  var pos = 0u64
-  for (step in 0u64 until WAVE_BYTES) {
-    val ms = remaining(clock,start,ch.timeout)
-    if (ms == 0u64) { return Bytes() }
-    val n = progressSize(ch.chunk,pos)
-    val got = net.recvTimeout(ch.socket,b.sub(pos,n),ms)
-    if (got == 0u64 || got > n) { return Bytes() }
-    pos = pos+got
-    ch.received = ch.received+got
-    if (pos == WAVE_BYTES) { return b }
+  for (step in 0u64 until WAVE_BYTES+1u64) {
+    if (ch.end == ch.cursor) {
+      val ms = remaining(clock,start,ch.timeout)
+      if (ms == 0u64) { return Bytes() }
+      val n = if (ch.chunk == WAVE_BYTES) { BATCH_BYTES } else { progressSize(ch.chunk,b.len) }
+      val got = net.recvTimeout(ch.socket,ch.rx.sub(0u64,n),ms)
+      if (got == 0u64 || got > n) { return Bytes() }
+      ch.cursor = 0u64
+      ch.end = got
+      ch.received = ch.received+got
+    }
+    val available = ch.end-ch.cursor
+    val take = progressSize(available,b.len)
+    b.append(ch.rx.sub(ch.cursor,take))
+    ch.cursor = ch.cursor+take
+    if (b.len == WAVE_BYTES) { return b }
   }
   Bytes()
 }

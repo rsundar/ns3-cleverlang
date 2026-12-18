@@ -14,7 +14,7 @@ The independent [distributed actor runtime](actors/README.md) implements a subse
 
 [Causal DST stress campaign](distributed/causality.md#seeded-stress-and-native-replay) · Run `python3 -B tests/dst/verify.py --stress` to compare generated workloads across fault-injected virtual workers, actor delivery and the public pthread port. Add `--stress-tsan` for ThreadSanitizer.
 
-[Phase 5 loopback processes](cluster/README.md) · Run `python3 -B tests/dst/verify.py --processes` for real worker processes, failure checks and serial equivalence. Use `--process-bench` for the scaling benchmark.
+[Phase 5 loopback processes](cluster/README.md) · Run `python3 -B tests/dst/verify.py --processes` for real worker processes, failure checks and serial equivalence. Use `--process-bench` to compare two wave sizes and `--process-profile` to measure coordinator phases and TCP calls.
 
 ## Event scheduler benchmarks
 

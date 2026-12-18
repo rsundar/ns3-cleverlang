@@ -77,8 +77,8 @@ private fun collect(net: &mut Net, clock: &mut Clock, ch: &mut Channel,
   false
 }
 
-// Stage one directed route at a time. The receiver must return its actual
-// receipt over TCP. A locally generated receipt cannot settle the gate.
+// Enqueue one route without waiting for the destination. Keep the
+// receipt slot live until the actual peer acknowledgement arrives.
 private fun relay(net: &mut Net, clock: &mut Clock, out: &mut Out, ch: &mut Channel,
                   s: &mut Cluster, lane: U64): Bool {
   val n = s.links[lane].outbox.len
@@ -86,12 +86,10 @@ private fun relay(net: &mut Net, clock: &mut Clock, out: &mut Out, ch: &mut Chan
     val kind = if (i == 0u64) { MANIFEST } else { RECORD }
     if (!sendTransfer(s,lane,kind)) { return false }
     val m = peekTransfer(s,lane,kind)
-    if (!transmit(net,clock,out,ch,encodeEnvelope(m)) ||
+    if (!bufferFrame(net,clock,out,ch,encodeEnvelope(m)) ||
         receiveTransfer(s,lane,m) != ACCEPTED) { return false }
   }
-  if (!sendTransfer(s,lane,RECEIPT)) { return false }
-  val ack = decodeEnvelope(receive(net,clock,ch))
-  ack.kind == RECEIPT && ack.src == ch.owner && receiveTransfer(s,lane,ack) == ACCEPTED
+  sendTransfer(s,lane,RECEIPT)
 }
 
 private fun exchange(net: &mut Net, clock: &mut Clock, out: &mut Out,
@@ -106,16 +104,31 @@ private fun exchange(net: &mut Net, clock: &mut Clock, out: &mut Out,
     counts[dst] = counts[dst] + x.cluster.links[i].outbox.len
     if (!relay(net,clock,out,peers[dst],x.cluster,i)) { return false }
   }
+  // Each destination receives routes in link order. The return stream
+  // has at most one fixed-size receipt per source, at most MAX_WORKERS.
+  for (i in 0u64 until peers.len) {
+    if (!flushFrames(net,clock,out,peers[i])) { return false }
+  }
+  for (i in 0u64 until x.cluster.links.len) {
+    val dst = x.cluster.links[i].dst
+    val ack = decodeEnvelope(receive(net,clock,peers[dst]))
+    if (ack.kind != RECEIPT || ack.src != dst || receiveTransfer(x.cluster,i,ack) != ACCEPTED) {
+      return false
+    }
+  }
   if (!commitProgram(x)) { return false }
   for (i in 0u64 until peers.len) {
     val m = control(peers[i],COMMITTED,round,x.cluster.ledger.len,counts[i],x.cluster.tick)
-    if (!transmit(net,clock,out,peers[i],m)) { return false }
+    if (!bufferFrame(net,clock,out,peers[i],m)) { return false }
   }
   for (rank in base until x.cluster.ledger.len) {
     val b = x.trace.births[rank]
     val dst = x.cluster.placement[b.event.context.toU64()]
     val m = control(peers[dst],ASSIGNED,round,rank,b.parent,b.ordinal)
-    if (!transmit(net,clock,out,peers[dst],m)) { return false }
+    if (!bufferFrame(net,clock,out,peers[dst],m)) { return false }
+  }
+  for (i in 0u64 until peers.len) {
+    if (!flushFrames(net,clock,out,peers[i])) { return false }
   }
   true
 }

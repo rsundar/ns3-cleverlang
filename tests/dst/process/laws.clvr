@@ -37,3 +37,13 @@ test "control frames bind session, owner, round and operation and reject nonzero
   grant.truncate(111u64)
   check(!identified(grant,a,GRANTED,7u64))
 }
+
+law buffered_append_fits(used: U64):
+  !roomForFrame(used) || (used +% WAVE_BYTES <= BATCH_BYTES && used +% WAVE_BYTES > used)
+  proof by bv
+
+law buffered_read_fits(pos: U64, available: U64):
+  pos >= WAVE_BYTES || available == 0u64 ||
+  (progressSize(available,pos) <= available && pos +% progressSize(available,pos) <= WAVE_BYTES &&
+    pos +% progressSize(available,pos) > pos)
+  proof by bv

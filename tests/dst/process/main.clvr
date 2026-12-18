@@ -25,7 +25,7 @@ fun workload(family: U64, seed: U32): Program {
     for (i in 0u64 until burst) { p.roots.push(Root(0u64,0u32,i)) }
     return p
   }
-  if (family == 5u64) {
+  if (family == 5u64 || family == 7u64) {
     // Thirty-two pipelines with two cross-context transfers per root.
     var p = program()
     for (i in 0u32 until 32u32) { p.initial.push(1u64) }
@@ -37,7 +37,7 @@ fun workload(family: U64, seed: U32): Program {
       }
     }
     for (i in 0u64 until 1024u64) {
-      p.roots.push(Root(i/128u64,(i%32u64).truncU32(),i))
+      p.roots.push(Root(if (family == 5u64) { i/128u64 } else { 0u64 },(i%32u64).truncU32(),i))
     }
     return p
   }
@@ -64,10 +64,10 @@ fun main(io: Io) {
   val family = readWord(cfg,88u64)
   val budget = readWord(cfg,96u64)
   if (!validOptions(opt) || n == 0u64 || n > MAX_WORKERS || id >= n || role > 1u64 ||
-      budget == 0u64 || budget > MAX_REGISTRATIONS || family > 6u64) { return }
+      budget == 0u64 || budget > MAX_REGISTRATIONS || family > 7u64) { return }
   val p = workload(family,seed)
   var placement = assigned(p.initial.len,n,layout)
-  if (family == 5u64) {
+  if (family == 5u64 || family == 7u64) {
     for (i in 0u64 until placement.len) { placement[i] = i % n }
   }
   var x = startProgram(p,placement,n,budget,opt.run,opt.epoch)

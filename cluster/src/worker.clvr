@@ -25,7 +25,7 @@ private fun observe(net: &mut Net, clock: &mut Clock, out: &mut Out,
   pushWord(b,r.children)
   pushWord(b,r.depth)
   pushWord(b,x.cluster.tick)
-  if (!transmit(net,clock,out,ch,b)) { return false }
+  if (!bufferFrame(net,clock,out,ch,b)) { return false }
   // Each destination has a FIFO outbox. Merge just this parent's
   // emissions into their original ordinal order for the coordinator.
   for (j in 0u64 until r.children) {
@@ -37,7 +37,7 @@ private fun observe(net: &mut Net, clock: &mut Clock, out: &mut Out,
         if (child.parent == rank && child.ordinal == j) {
           val m = Envelope(RECORD,ch.run,ch.epoch,x.cluster.round,ch.owner,
                            x.cluster.links[i].dst,seq+1u64,child)
-          if (!transmit(net,clock,out,ch,encodeEnvelope(m))) { return false }
+          if (!bufferFrame(net,clock,out,ch,encodeEnvelope(m))) { return false }
           x.cluster.links[i].issued = seq+1u64
           found = true
           break
@@ -132,7 +132,7 @@ fun runOwner(net: &mut Net, clock: &mut Clock, out: &mut Out, ch: &mut Channel,
     if (i != id) { x.cluster.workers[i].queue = worker(0u32) }
   }
   val hi = control(ch,HELLO,0u64,x.cluster.workers.len,x.cluster.ledger.len,x.cluster.budget)
-  if (!transmit(net,clock,out,ch,hi)) { return false }
+  if (!bufferFrame(net,clock,out,ch,hi)) { return false }
   for (round in 0u64 until x.cluster.budget+1u64) {
     val t = peekWorker(x.cluster.workers[id].queue).tick
     val head = control(ch,HEAD,round,t,x.cluster.completed,x.cluster.ledger.len)

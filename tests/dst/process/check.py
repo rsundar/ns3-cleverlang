@@ -334,15 +334,61 @@ def faults(binary):
           flush=True)
 
 
-def benchmark(binary, repetitions=5):
+def pipeline_checks(binary):
+    # Owner 0 emits to owner 1 first and back to itself second. Hold the
+    # first receipt until the second route has arrived. Both streams must
+    # advance, but even a valid second receipt cannot open the barrier.
+    case = Case(2, 2, mapping=19, timeout=2000)
+    with group(binary) as spawn:
+        root = spawn(case.config())
+        addr = ("127.0.0.1", root.port())
+        with socket.create_connection(addr, 3) as a, socket.create_connection(addr, 3) as b:
+            for owner, conn in enumerate((a, b)):
+                conn.sendall(message(HELLO, 2, 1, 4096, owner=owner) +
+                             message(HEAD, EMPTY if owner else 0, 0, 1, owner=owner))
+            for owner, conn in enumerate((a, b)):
+                if read_frame(conn) != message(GRANT, 0, 1, owner=owner):
+                    raise RuntimeError("Unexpected grant before two-route cut")
+            first = WIRE.pack(1, 1, RUN, EPOCH, 0, 0, 1, 1, 0, 0, 2, 1, 1, 3)
+            second = WIRE.pack(1, 1, RUN, EPOCH, 0, 0, 0, 1, 0, 1, 0, 2, 2, 5)
+            a.sendall(message(OBS, 0, 0, 1, EMPTY, 1, 2, 0, 0) + first + second + message(SEAL, 0, 1, 2))
+            b.sendall(message(SEAL, 0, 0, 0, owner=1))
+            for dst, conn, expected in ((1, b, first), (0, a, second)):
+                manifest = WIRE.pack(1, 2, RUN, EPOCH, 0, 0, dst, 1, *([0]*6))
+                if read_frame(conn) != manifest or read_frame(conn) != expected:
+                    raise RuntimeError(f"Incorrect route to owner {dst}")
+            a.sendall(WIRE.pack(1, 3, RUN, EPOCH, 0, 0, 0, 1, *([0]*6)))
+            # The first stream now supplies only part of a receipt.
+            b.sendall(WIRE.pack(1, 3, RUN, EPOCH, 0, 1, 0, 1, *([0]*6))[:-1])
+            b.shutdown(socket.SHUT_WR)
+            failed(root)
+            if root.rounds or any(frame[2:4] == (CONTROL, COMMIT) for frame in STAMPED.iter_unpack(root.frames)):
+                raise RuntimeError("Missing receipt permitted commit")
+
+    # Send a whole frame followed by an incomplete one in one write.
+    # No bytes from the partial frame can count as a complete HEAD.
+    with group(binary) as spawn:
+        root = spawn(Case(1, 2, timeout=1000).config())
+        with socket.create_connection(("127.0.0.1", root.port()), 3) as peer:
+            peer.sendall(message(HELLO, 1, 1, 4096) + message(HEAD, 0, 0, 1)[:73])
+            peer.shutdown(socket.SHUT_WR)
+            failed(root)
+            if root.sent:
+                raise RuntimeError("Granted with a truncated buffered HEAD")
+    print(f"{binary.name} concurrent routes, out-of-order receipt and partial buffered frame passed")
+
+
+def benchmark(binary, repetitions=5, family=5):
+    expected_waves = 24 if family == 5 else 3
+    print(f"Balanced workload with {3072//expected_waves} callbacks per wave")
     # The coordinator times only the live protocol, including shutdown,
     # independently of Python, compilation, process startup and oracle checks.
     print("workers,events,median_ms,events_per_sec,relative_to_one,peak_rss_sum_MiB,tcp_bytes")
     for width in (1, 2, 4, 8):
         samples = []
         for i in range(1+repetitions):
-            _, result = simulate(binary, Case(width, 5, trace=False))
-            if result["callbacks"] != [3072//width] * width or result["waves"] != 24:
+            _, result = simulate(binary, Case(width, family, trace=False))
+            if result["callbacks"] != [3072//width] * width or result["waves"] != expected_waves:
                 raise RuntimeError(f"Unexpected benchmark distribution {result}")
             if i:
                 samples.append(result)
@@ -405,25 +451,32 @@ def replay_processes(binary, clever, path, tmp):
     print(f"Replayed {total} frames across {case.width+1} processes")
 
 
-def check_processes(tmp, clever, prove, record=None, bench=False, replay=None):
-    if not bench and replay is None:
-        prove(tmp, "tests/dst/process/laws.clvr", 5)
+def check_processes(tmp, clever, prove, record=None, bench=False, replay=None, profile=False):
+    if not bench and not profile and replay is None:
+        prove(tmp, "tests/dst/process/laws.clvr", 7)
     binary = tmp/"process-node"
     subprocess.run([clever, "c", HERE/"main.clvr", "--exe", "-o", binary], cwd=ROOT, check=True)
     if replay is not None:
         replay_processes(binary, clever, replay, tmp)
         return
+    if profile:
+        from .profile_tcp import profile as measure
+        measure(tmp, str(binary)+".c", simulate, Case)
+        return
     if bench:
         benchmark(binary)
+        benchmark(binary, family=7)
         return
     campaign(binary, record)
     if record:
         seal_record(record, clever)
         replay_processes(binary, clever, record, tmp)
     faults(binary)
+    pipeline_checks(binary)
     instrumented = tmp/"process-asan"
     subprocess.run(["clang", "-std=c11", "-O1", "-pthread", "-fsanitize=address,undefined",
                     "-fno-sanitize-recover=all", str(binary)+".c", "-o", instrumented],
                    cwd=ROOT, check=True)
     campaign(instrumented)
     faults(instrumented)
+    pipeline_checks(instrumented)
