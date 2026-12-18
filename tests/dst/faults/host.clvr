@@ -1,0 +1,214 @@
+package faulttest
+import waves.*
+import eventruntime.*
+import dst.*
+
+// Fault flags. Separate schedule and transport streams never draw from
+// workload generation. Every deadline counts virtual host service sweeps.
+const PAUSE: U64 = 1u64
+const PARTITION: U64 = 2u64
+const LOSE_DATA: U64 = 4u64
+const LOSE_MANIFEST: U64 = 8u64
+const LOSE_ACK: U64 = 16u64
+const LOSE_SUMMARY: U64 = 32u64
+const COPIES: U64 = 64u64
+const JITTER: U64 = 128u64
+const MANAGER_PAUSE: U64 = 256u64
+const PRESSURE: U64 = 512u64
+const DEAD_OWNER: U64 = 1024u64
+const DEAD_MANAGER: U64 = 2048u64
+const DEAD_ROOT: U64 = 4096u64
+const BLACKHOLE: U64 = 8192u64
+const SILENCE: U64 = 32u64
+
+const HEALTHY: U64 = 0u64
+const TIMEOUT: U64 = 1u64
+const RETRIES: U64 = 2u64
+const DEADLOCK: U64 = 3u64
+const LIVELOCK: U64 = 4u64
+const CUTOFF: U64 = 5u64
+const CAUSALITY: U64 = 6u64
+const ORDERING: U64 = 7u64
+const CONSERVATION: U64 = 8u64
+const ISOLATION: U64 = 9u64
+const TERMINATION: U64 = 10u64
+const PROTOCOL: U64 = 11u64
+const STARVED: U64 = 12u64
+
+data Silent(val unused: Bool)
+fun Silent.note(&mut this, at: U64, round: U64, tick: U64, op: U64, a: U64, b: U64, c: U64) {}
+cap class Recorder models Silent {
+  extern fun note(&mut this, at: U64, round: U64, tick: U64, op: U64, a: U64, b: U64, c: U64) = "fault_note"
+}
+
+data Plan(val profile: U32, val seed: U32, val count: U64, val placement: U32,
+          val schedule: U32, val transport: U32, val flags: U64, val mutant: U64, val budget: U64)
+data Attempt(val flight: Flight, val due: U64, val lost: Bool)
+data Host(val plan: Plan, val now: U64, val last: U64, val progress: Buf<U64>,
+          val pending: Buf<Attempt>, val old: Flight, val lastCopy: Flight,
+          val observed: U64, val retries: U64, val copies: U64, val blocked: U64,
+          val outcome: U64, val noise: U64, val lastBusy: U64, val healAt: U64, val bus: ActorBus)
+
+fun selected(h: &Host, bit: U64): Bool = (h.plan.flags & bit) != 0u64
+fun useful(h: &mut Host, owner: U64) {
+  h.last = h.now
+  if (owner < h.progress.len) { h.progress[owner] = h.now }
+}
+
+fun hostFor(s: &Cluster, plan: Plan): Host {
+  val empty = packetFlight(s,0u64,RECORD,0u64)
+  var slots = Buf<Attempt>()
+  // 48 tree slots, followed by three independent timers per directed route.
+  for (i in 0u64 until 48u64 + 3u64 * plan.count * plan.count) {
+    slots.push(Attempt(empty,0u64,false))
+  }
+  var progress = Buf<U64>()
+  for (i in 0u64 until plan.count) { progress.push(0u64) }
+  Host(plan,0u64,0u64,progress,slots,empty,empty,0u64,0u64,0u64,0u64,HEALTHY,0u64,0u64,0u64,directBus())
+}
+
+fun rotated(i: U64, width: U64, salt: U64): U64 =
+  (i + salt % width) % width
+
+// Each physical attempt either arrives after a delay, or is absent from
+// the wire until the sender's deadline. Retained slots remain occupied.
+private fun launch(h: &mut Host, f: Flight, slot: U64): Attempt {
+  val k = f.packet.kind
+  val bit = if (k == RECORD) { LOSE_DATA } else if (k == MANIFEST) { LOSE_MANIFEST }
+    else if (k == RECEIPT) { LOSE_ACK } else { LOSE_SUMMARY }
+  val noise = mix(h.noise.truncU32() ^ slot.truncU32()).toU64()
+  val affected = k != 0u64 && f.packet.src == 0u64 && f.packet.dst == 1u64 &&
+    selected(h,PARTITION)
+  if (affected && h.healAt == 0u64) { h.healAt = h.now + 7u64 }
+  val cut = affected && h.now < h.healAt
+  val lost = (k == RECEIPT && selected(h,BLACKHOLE)) || cut ||
+    (selected(h,bit) && ((h.observed & bit) == 0u64 || (f.attempts == 1u64 && noise % 11u64 == 0u64)))
+  if (cut) { h.observed = h.observed | PARTITION }
+  if (lost) { h.observed = h.observed | bit }
+  val delay = if (lost) { RETRY_DELAY } else if (selected(h,JITTER)) { 1u64 + noise % 3u64 } else { 1u64 }
+  if (delay > 1u64 && !lost) { h.observed = h.observed | JITTER }
+  Attempt(f,h.now + delay,lost)
+}
+
+private fun service(s: &mut Cluster, h: &mut Host, log: &mut Recorder,
+                    slot: U64, fresh: Flight): U64 {
+  if (fresh.attempts == 0u64) { return HEALTHY }
+  val kind = fresh.packet.kind
+  val owner = if (kind != 0u64) { fresh.packet.src }
+    else if (fresh.summary.node >= s.workers.len) { fresh.summary.node - s.workers.len }
+    else { NO_RANK }
+  var t = h.pending[slot]
+  if (t.flight.attempts == 0u64) {
+    t = launch(h,fresh,slot)
+    h.pending[slot] = t
+    log.note(h.now,s.round,s.tick,if (t.lost) { 11u64 } else { 10u64 },slot,t.due,fresh.packet.sequence)
+    return HEALTHY
+  }
+  if (t.flight.packet != fresh.packet || t.flight.summary != fresh.summary) { return ISOLATION }
+  if (h.now < t.due) { return HEALTHY }
+  if (t.lost) {
+    val decision = retryFlight(s,t.flight,h.now)
+    log.note(h.now,s.round,s.tick,12u64,slot,t.flight.attempts,decision)
+    if (decision == EXHAUSTED_RETRIES) { return RETRIES }
+    if (decision != RETRANSMIT) { return PROTOCOL }
+    h.retries = h.retries + 1u64
+    val retry = launch(h,t.flight,slot)
+    h.pending[slot] = retry
+    log.note(h.now,s.round,s.tick,if (retry.lost) { 11u64 } else { 10u64 },slot,retry.due,fresh.packet.sequence)
+    return HEALTHY
+  }
+  // Optionally deliver the actual decoded actor envelope, including retries.
+  if (kind != 0u64 && !h.bus.direct) {
+    t.flight.packet = carry(h.bus,t.flight.packet)
+    if (t.flight.packet != fresh.packet) { return ISOLATION }
+  }
+  if (acceptFlight(s,t.flight) != ACCEPTED) { return PROTOCOL }
+  h.pending[slot].flight.attempts = 0u64
+  useful(h,owner)
+  log.note(h.now,s.round,s.tick,13u64,slot,t.flight.attempts,fresh.packet.sequence)
+  if (kind != 0u64) {
+    h.old = t.flight
+    if (kind == MANIFEST) { h.lastCopy = t.flight }
+  }
+  if (selected(h,COPIES)) {
+    val expected = if (kind == 0u64) { REJECTED } else { DUPLICATE }
+    if (kind != 0u64 && !h.bus.direct) {
+      t.flight.packet = carry(h.bus,t.flight.packet)
+      if (t.flight.packet != fresh.packet) { return ISOLATION }
+    }
+    if (acceptFlight(s,t.flight) != expected) { return CONSERVATION }
+    log.note(h.now,s.round,s.tick,14u64,slot,expected,0u64)
+    h.copies = h.copies + 1u64
+    h.observed = h.observed | COPIES
+  }
+  if (h.plan.mutant == 3u64 && kind == RECORD) { s.staged.push(t.flight.packet.child) }
+  HEALTHY
+}
+
+fun summaries(s: &mut Cluster, h: &mut Host, log: &mut Recorder, salt: U64): U64 {
+  val width = s.workers.len * 2u64
+  for (gate in 0u64 until 3u64) {
+    for (i in 0u64 until width - 2u64) {
+      val node = 2u64 + rotated(i,width-2u64,salt)
+      val f = managerFlight(s,gate,node,h.now)
+      if (f.attempts > 0u64) {
+        if (node == 2u64 && (selected(h,DEAD_MANAGER) ||
+            (selected(h,MANAGER_PAUSE) && h.now <= 8u64))) {
+          h.observed = h.observed | MANAGER_PAUSE
+        } else {
+          val status = service(s,h,log,gate*16u64 + node,f)
+          if (status != HEALTHY) { return status }
+        }
+      }
+    }
+  }
+  HEALTHY
+}
+
+private fun routeAttempt(s: &mut Cluster, h: &mut Host, log: &mut Recorder, lane: U64, k: U64): U64 {
+  val f = packetFlight(s,lane,k,h.now)
+  if (f.attempts == 0u64) { return HEALTHY }
+  // Mutations disable delivery and its retry timer. Repeated traffic
+  // in the second case must never count as useful progress.
+  if (k == RECEIPT && (h.plan.mutant == 6u64 || h.plan.mutant == 7u64)) {
+    if (h.plan.mutant == 7u64 && acceptFlight(s,h.lastCopy) == DUPLICATE) {
+      log.note(h.now,s.round,s.tick,15u64,lane,k,0u64)
+      h.lastBusy = h.now
+    }
+    return HEALTHY
+  }
+  if (h.plan.mutant == 9u64 && s.links[lane].dataSlot.kind == RECORD &&
+      s.links[lane].control.kind == MANIFEST) {
+    // A broken shared credit blocks both sends and disables their timers.
+    h.pending[48u64 + 3u64 * lane + k - 1u64].flight.attempts = 0u64
+    return HEALTHY
+  }
+  service(s,h,log,48u64 + 3u64 * lane + k - 1u64,f)
+}
+
+fun routes(s: &mut Cluster, h: &mut Host, log: &mut Recorder, salt: U64): U64 {
+  var used = 0u64
+  for (i in 0u64 until s.links.len) {
+    if (s.links[i].dataSlot.kind == RECORD) { used = used + 1u64 }
+  }
+  val capacity = if (selected(h,PRESSURE)) { 1u64 + h.plan.transport.toU64() % 3u64 } else { s.links.len }
+  for (i in 0u64 until s.links.len) {
+    val lane = rotated(i,s.links.len,salt)
+    for (j in 0u64 until 3u64) {
+      val k = 1u64 + rotated(j,3u64,salt)
+      if (readyToSend(s.links[lane],k)) {
+        if (k == RECORD && used >= capacity) {
+          h.observed = h.observed | PRESSURE
+          h.blocked = h.blocked + 1u64
+        } else {
+          if (!sendTransfer(s,lane,k)) { return PROTOCOL }
+          if (k == RECORD) { used = used + 1u64 }
+          log.note(h.now,s.round,s.tick,9u64,lane,s.links[lane].src,s.links[lane].dst)
+        }
+      }
+      val status = routeAttempt(s,h,log,lane,k)
+      if (status != HEALTHY) { return status }
+    }
+  }
+  HEALTHY
+}

@@ -1,6 +1,6 @@
 # Distributed event implementation checklist
 
-Three of the five [planned stages](../docs/deterministic-simulation-testing.md#delivery-order-and-exit-criteria) are complete. Phase 3 runs a closed simulation across virtual workers in one process. The next stage exercises faults and recovery. Live cluster deployment is Phase 5.
+Four of the five [planned stages](../docs/deterministic-simulation-testing.md#delivery-order-and-exit-criteria) are complete. Phase 3 runs a closed simulation across virtual workers in one process. Phase 4 adds bounded virtual fault recovery. Phase 5 moves the protocol to separate processes and hosts.
 
 ## Completed foundations
 
@@ -21,9 +21,19 @@ Three of the five [planned stages](../docs/deterministic-simulation-testing.md#d
 - [x] Replay all enabled edges of the finite two-worker model and retain shortest counterexamples for five protocol defects.
 - [x] Run every corpus input through the actor adapter at four worker counts.
 
-## Remaining stages
+## Phase 4 complete within the virtual fault bounds
 
-- [ ] **Phase 4.** Seed faults, vary backpressure, pause workers, lose ACKs and heal links. Check recovery or explicit abort and reproduce the first divergent step.
+- [x] [Seeded fault campaigns](recovery.md) cover loss, direction-specific partitions, duplicate traffic, delayed reports, queue pressure and recovery.
+- [x] Bound retries and abort permanent loss. Check per-owner progress and distinguish blocked work, duplicate traffic, starvation and budget cutoff.
+- [x] Replay the combined two-worker graph and compare recovered callbacks with the serial oracle. Record and reduce failures. Run `python3 -B tests/dst/verify.py --faults`.
+
+## Phase 4E causal dependencies
+
+- [x] [Execute causal event graphs](causality.md) with state-dependent fan-out, joins, repeated contexts and feedback. Compare full histories against the serial oracle.
+- [x] Prove abstract finite-run equivalence and progress, exhaust bounded worker schedules and replay fault campaigns. Run `python3 -B tests/dst/verify.py --causal` with Lean 4.34.0.
+
+## Remaining stage
+
 - [ ] **Phase 5.** Run the same simulation protocol in separate processes over loopback, then across hosts. Verify shutdown, disconnects and process loss. Measure throughput, memory, traffic and scaling against the single-worker baseline.
 
 Cross-owner event cancellation, worker migration, arbitrary native handlers, positive lookahead and checkpoint recovery are outside the initial closed-workload contract. Cancelling a producer does not cancel a scheduled simulation event.
@@ -55,7 +65,7 @@ flowchart LR
 
 A route exists for each nonempty source and destination pair. Its sender retains a bounded immutable outbox. Each route allows one outstanding data record plus one independent control packet. A manifest carries the final sequence N and can overtake data. Ordered records 1 through N and a matching manifest enable a reverse receipt in the vacated control slot. A repeated packet with matching identity and contents is harmless. Rejected packets leave the original slot intact. Admission reorders validated children by parent rank and emission ordinal, including when the sender and receiver are the same worker.
 
-The [wire format](src/envelope.clvr) is exactly 112 bytes. Its little-endian U64 fields are version, kind, run, epoch, round, source, destination, sequence or count, parent rank, ordinal, tick, context, handler label and payload. Context and label must fit U32. Control packets zero the child fields. This virtual transport validates a delivery against the retained packet. Separate processes will need their own transport ownership and failure handling. A missing packet or receipt stalls the barrier until the host resumes delivery. There is no retry or crash recovery in this stage.
+The [wire format](src/envelope.clvr) is exactly 112 bytes. Its little-endian U64 fields are version, kind, run, epoch, round, source, destination, sequence or count, parent rank, ordinal, tick, context, handler label and payload. Context and label must fit U32. Control packets zero the child fields. This virtual transport validates a delivery against the retained packet. Separate processes will need their own transport ownership and failure handling. A missing packet or receipt stalls the barrier until the host resumes delivery. The [Phase 4 host](recovery.md) adds explicit attempt timers to this baseline.
 
 ### Verification
 

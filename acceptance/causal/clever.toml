@@ -1,0 +1,7 @@
+[package]
+name = "causalmodel"
+
+[deps]
+causal = { path = "../../causal" }
+waves = { path = "../../distributed" }
+ns3events = { path = "../.." }

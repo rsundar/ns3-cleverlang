@@ -1,0 +1,73 @@
+package faulttest
+import waves.*
+
+law no_early_retry(now: U64, last: U64, n: U64):
+  retryDecision(now,last,n) == RETRY_WAIT ||
+  (now >= last && now -% last >= RETRY_DELAY)
+  proof by bv
+
+law retry_bound(now: U64, last: U64, n: U64):
+  retryDecision(now,last,n) != RETRANSMIT ||
+  (n +% 1u64 > n && n +% 1u64 <= ATTEMPT_LIMIT)
+  proof by bv
+
+law expired_attempt_decides(now: U64, last: U64, n: U64):
+  !elapsedHost(now,last,RETRY_DELAY) ||
+  retryDecision(now,last,n) == (if (n < ATTEMPT_LIMIT) { RETRANSMIT } else { EXHAUSTED_RETRIES })
+  proof by bv
+
+law clock_regression_is_inert(now: U64, last: U64, limit: U64):
+  now >= last || !elapsedHost(now,last,limit)
+  proof by bv
+
+law deadline_at_boundary(now: U64, delay: U64):
+  now +% delay < now || elapsedHost(now +% delay,now,delay)
+  proof by bv
+
+test "stale expiry cannot abort a restarted session or reopen a terminal" {
+  var a = clusterSession(Buf<U64>(),2u64,1u64,9u64,2u64)
+  a.deferred = true
+  check(closeRoots(a) && report(a,0u64,0u64))
+  var f = managerFlight(a,HEADS,2u64,0u64)
+  for (i in 1u64 until ATTEMPT_LIMIT) {
+    check(retryFlight(a,f,i * RETRY_DELAY) == RETRANSMIT)
+  }
+  var b = clusterSession(Buf<U64>(),2u64,1u64,9u64,3u64)
+  b.deferred = true
+  check(closeRoots(b) && report(b,0u64,0u64))
+  check(retryFlight(b,f,100u64) == OBSOLETE && acceptFlight(b,f) == REJECTED)
+  check(b.phase == REPORTING && !grantWave(b))
+  check(retryFlight(a,f,100u64) == EXHAUSTED_RETRIES && a.phase == ABORTED)
+  check(!report(a,1u64,0u64) && !grantWave(a) && acceptFlight(a,f) == REJECTED)
+  var c = cluster(Buf<U64>(),1u64,1u64)
+  check(closeRoots(c) && report(c,0u64,0u64) && grantWave(c))
+  check(!stalled(c,99u64,0u64,5u64) && c.phase == DRAINED)
+}
+
+test "cyclic full data slots leave control traffic independent through link healing" {
+  var ids = Buf<U64>()
+  ids.push(0u64)
+  ids.push(1u64)
+  var s = cluster(ids,2u64,4u64)
+  for (i in 0u64 until 2u64) {
+    check(rootEvent(s,Event(5u64,i.truncU32(),1u32,i)))
+  }
+  check(closeRoots(s) && report(s,0u64,0u64) && report(s,1u64,0u64) && grantWave(s))
+  for (i in 0u64 until 2u64) {
+    check(dispatchEvent(s,i,0u64) == i)
+    check(emitChild(s,i,0u64,i,Event(5u64,(1u64-i).truncU32(),2u32,i)))
+    check(finishEvent(s,i,0u64,i) && sealWave(s,i,0u64))
+  }
+  check(beginTransfers(s) && sendTransfer(s,0u64,RECORD) && sendTransfer(s,1u64,RECORD))
+  for (i in 0u64 until 2u64) {
+    check(sendTransfer(s,i,MANIFEST) && deliverTransfer(s,i,MANIFEST) && !sendTransfer(s,i,RECEIPT))
+  }
+  for (i in 0u64 until 2u64) {
+    val lane = 1u64-i
+    var f = packetFlight(s,lane,RECORD,10u64)
+    check(retryFlight(s,f,14u64) == RETRANSMIT && s.links[lane].issued == 1u64)
+    check(acceptFlight(s,f) == ACCEPTED && acceptFlight(s,f) == DUPLICATE)
+    check(sendTransfer(s,lane,RECEIPT) && !commitWave(s) && deliverTransfer(s,lane,RECEIPT))
+  }
+  check(commitWave(s) && s.ledger.len == 4u64 && s.ledger[2u64].payload == 0u64)
+}

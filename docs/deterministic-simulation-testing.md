@@ -92,6 +92,8 @@ Check every transition on small cases. For long runs stream per-node digests and
 
 ## Delivery order and exit criteria
 
+The [virtual fault campaign guide](../distributed/recovery.md) documents Phase 4 scenarios, proof bounds, artifacts and replay commands.
+
 Proposed paths are relative to the repository root. Keep the implementation in CleverLang, with C for native host integration and Python for builds, artifacts and running independent seeds.
 
 | Stage | Deliverable | Exit criterion |

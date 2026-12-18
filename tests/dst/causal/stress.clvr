@@ -1,0 +1,223 @@
+package causaltest
+import causal.*
+import causalmodel.*
+import waves.*
+import faulttest.*
+import eventruntime.*
+import ns3events.*
+import dst.mix
+
+@limits(heap = 2048 MiB)
+
+// Test-only bridge for a fresh public pthread port. Inputs are separate
+// from the expected trace. The port has to generate all children itself.
+export fun portGuard(kind: U64, arg: U64, value: U64, visit: U64): Bool =
+  enabledEdge(kind,arg,value,visit)
+export fun portValue(prior: U64, scale: U64, bias: U64, payload: U64): U64 =
+  updateValue(prior,scale,bias,payload)
+
+private fun nativeInput(log: &mut Recorder, p: &Program, ref: &History) {
+  for (i in 0u64 until p.initial.len) {
+    log.note(i,0u64,0u64,60u64,p.initial[i],0u64,0u64)
+  }
+  for (i in 0u64 until p.rules.len) {
+    val r = p.rules[i]
+    log.note(i,0u64,0u64,61u64,r.ctx.toU64(),r.scale,r.bias)
+  }
+  for (i in 0u64 until p.edges.len) {
+    val e = p.edges[i]
+    log.note(e.src.toU64(),e.dst.toU64(),e.delay,62u64,e.offset,e.guard,e.arg)
+  }
+  for (i in 0u64 until p.roots.len) {
+    val r = p.roots[i]
+    log.note(i,0u64,0u64,63u64,r.tick,r.label.toU64(),r.payload)
+  }
+  for (i in 0u64 until ref.rows.len) {
+    val b = ref.births[i]
+    val r = ref.rows[i]
+    log.note(i,b.parent,b.ordinal,64u64,b.event.tick,b.event.label.toU64(),b.event.payload)
+    log.note(i,r.previous,r.visit,65u64,r.prior,r.value,r.children)
+    log.note(i,b.event.context.toU64(),r.depth,66u64,0u64,0u64,0u64)
+  }
+}
+
+// Observe real queues after every host sweep. A dispatched but delayed
+// callback leaves the queue before it is counted as completed.
+private fun balanced(s: &Cluster): Bool {
+  var active = 0u64
+  var processed = 0u64
+  var registered = 0u64
+  var owed = 0u64
+  for (i in 0u64 until s.workers.len) {
+    if (s.workers[i].queue.processed > s.workers[i].queue.registered) { return false }
+    registered = registered + s.workers[i].queue.registered
+    processed = processed + s.workers[i].queue.processed
+    if (s.workers[i].active != NO_RANK) {
+      if (s.phase != RUNNING || s.workers[i].active >= s.ledger.len || published(s,SEALS,i)) { return false }
+      active = active + 1u64
+    }
+    owed = owed + s.workers[i].owed
+  }
+  var received = 0u64
+  var sent = 0u64
+  var due = 0u64
+  for (i in 0u64 until s.links.len) {
+    if (s.links[i].received > s.links[i].issued || s.links[i].issued > s.links[i].outbox.len) { return false }
+    if (!s.links[i].acknowledged) { due = due + 1u64 }
+    else if (s.links[i].received != s.links[i].outbox.len || s.links[i].received != s.links[i].expected) { return false }
+    sent = sent + s.links[i].outbox.len
+    received = received + s.links[i].received
+  }
+  registered == s.ledger.len && processed == s.completed + active &&
+    received == s.staged.len && sent == s.emissions && due == owed
+}
+
+private fun workersStep(log: &mut Recorder, p: &Program, x: &mut Execution,
+                        h: &mut Host, ref: &History, salt: U64): U64 {
+  val count = h.plan.count
+  val round = x.cluster.round
+  for (i in 0u64 until count) {
+    val id = rotated(i,count,salt)
+    // Timer-driven pauses include time spent holding a dispatched callback.
+    if ((id == 0u64 && h.now <= 5u64) ||
+        (h.now % 7u64 != 0u64 && draw(salt.truncU32(),21u32,id) % 4u64 == 0u64)) {
+      h.observed = h.observed | PAUSE
+    } else if (x.cluster.phase == REPORTING && !published(x.cluster,HEADS,id)) {
+      if (!report(x.cluster,id,round)) { return PROTOCOL }
+      useful(h,id)
+      log.note(h.now,round,x.cluster.tick,1u64,id,peekWorker(x.cluster.workers[id].queue).tick,0u64)
+    } else if (x.cluster.phase == RUNNING && !published(x.cluster,SEALS,id)) {
+      val active = x.cluster.workers[id].active
+      if (active != NO_RANK) {
+        // Probes are real calls. Neither may advance a busy worker.
+        if (dispatchEvent(x.cluster,id,round) != NO_RANK || sealWave(x.cluster,id,round)) { return ISOLATION }
+        if (!applyRule(p,x,id,active)) { return PROTOCOL }
+        if (h.plan.mutant == 1u64) { x.trace.rows[active].prior = x.trace.rows[active].prior ^ 1u64 }
+        log.note(h.now,round,x.cluster.tick,3u64,id,active,x.trace.rows[active].value)
+        if (active >= ref.rows.len || x.trace.rows[active] != ref.rows[active] ||
+            x.trace.births[active] != ref.births[active]) { return ORDERING }
+      } else {
+        val rank = dispatchEvent(x.cluster,id,round)
+        log.note(h.now,round,x.cluster.tick,4u64,id,rank,0u64)
+        if (rank == NO_RANK && !sealWave(x.cluster,id,round)) { return PROTOCOL }
+      }
+      useful(h,id)
+    }
+  }
+  HEALTHY
+}
+
+private fun advance(log: &mut Recorder, x: &mut Execution, h: &mut Host, ref: &History): U64 {
+  val round = x.cluster.round
+  val tick = x.cluster.tick
+  if (x.cluster.phase == REPORTING) {
+    if (!grantProgram(x)) { return if (x.cluster.phase == ABORTED) { PROTOCOL } else { HEALTHY } }
+    var first = EMPTY
+    for (i in 0u64 until x.cluster.ledger.len) {
+      if (x.trace.rows[i].visit == 0u64 && x.cluster.ledger[i].tick < first) {
+        first = x.cluster.ledger[i].tick
+      }
+    }
+    for (i in 0u64 until h.plan.count) {
+      if (!published(x.cluster,HEADS,i)) { return CAUSALITY }
+    }
+    if ((first == EMPTY) != (x.cluster.phase == DRAINED) ||
+        (first != EMPTY && first != x.cluster.tick)) { return CAUSALITY }
+    log.note(h.now,round,x.cluster.tick,2u64,first,x.cluster.completed,x.cluster.ledger.len)
+  } else if (x.cluster.phase == RUNNING) {
+    if (!beginTransfers(x.cluster)) { return HEALTHY }
+    for (i in 0u64 until x.cluster.ledger.len) {
+      if (x.cluster.ledger[i].tick <= tick && x.trace.rows[i].visit == 0u64) { return CAUSALITY }
+    }
+    for (i in 0u64 until h.plan.count) {
+      if (!published(x.cluster,SEALS,i)) { return CAUSALITY }
+    }
+    log.note(h.now,round,tick,6u64,x.cluster.links.len,x.cluster.emissions,0u64)
+  } else if (x.cluster.phase == EXCHANGING) {
+    val n = x.cluster.ledger.len
+    if (!readyMask(branchAt(x.cluster,SETTLED,1u64).mask)) {
+      if (commitProgram(x) || x.cluster.ledger.len != n) { return CAUSALITY }
+      return HEALTHY
+    }
+    for (i in 0u64 until x.cluster.links.len) {
+      if (!x.cluster.links[i].acknowledged) { return CAUSALITY }
+    }
+    if (h.plan.mutant == 2u64 && x.cluster.staged.len > 0u64) {
+      x.cluster.staged[0u64].event.payload = x.cluster.staged[0u64].event.payload ^ 1u64
+    }
+    for (i in 0u64 until x.cluster.staged.len) {
+      if (n+i >= ref.births.len || x.cluster.staged[i] != ref.births[n+i]) { return ORDERING }
+    }
+    if (!commitProgram(x)) { return PROTOCOL }
+    log.note(h.now,round,tick,7u64,x.cluster.ledger.len,x.cluster.completed,0u64)
+    if (h.old.attempts > 0u64 && (acceptFlight(x.cluster,h.old) != REJECTED ||
+        retryFlight(x.cluster,h.old,h.now) != OBSOLETE)) { return ISOLATION }
+  } else { return PROTOCOL }
+  useful(h,NO_RANK)
+  HEALTHY
+}
+
+private fun simulate(log: &mut Recorder, p: &Program, ref: &History, plan: Plan, actors: Bool): U64 {
+  val owners = assigned(p.initial.len,plan.count,plan.placement)
+  var x = startProgram(p,owners,plan.count,CASE_LIMIT,plan.seed.toU64()+1u64,1u64)
+  x.cluster.deferred = true
+  var h = hostFor(x.cluster,plan)
+  if (actors) { h.bus = actorBus(plan.count,x.cluster.runId) }
+  for (j in 0u64 until plan.budget) {
+    h.now = j + 1u64
+    val salt = mix(plan.schedule +% h.now.truncU32()).toU64()
+    h.noise = mix(plan.transport +% h.now.truncU32()).toU64()
+    val t = x.cluster.tick
+    val round = x.cluster.round
+    val phase = x.cluster.phase
+    log.note(h.now,round,t,0u64,phase,salt,h.noise)
+    if (phase == EXCHANGING && h.old.attempts > 0u64 && h.old.packet.round < round) {
+      // Exercise stale delivery while a new exchange reuses lane indices.
+      if (acceptFlight(x.cluster,h.old) != REJECTED || retryFlight(x.cluster,h.old,h.now) != OBSOLETE) {
+        return ISOLATION
+      }
+    }
+    val result = if (phase == EXCHANGING) { routes(x.cluster,h,log,salt) }
+      else { workersStep(log,p,x,h,ref,salt) }
+    if (result != HEALTHY) { return result }
+    val status = summaries(x.cluster,h,log,salt)
+    if (status != HEALTHY) { return status }
+    if (t != x.cluster.tick || round != x.cluster.round || phase != x.cluster.phase) { return CAUSALITY }
+    if (plan.mutant == 10u64 && x.cluster.staged.len > 0u64) {
+      x.cluster.staged.truncate(0u64)
+    }
+    if (!balanced(x.cluster)) { return CONSERVATION }
+    val step = advance(log,x,h,ref)
+    if (step != HEALTHY) { return step }
+    if (x.cluster.phase == DRAINED) {
+      for (i in 0u64 until h.pending.len) {
+        if (h.pending[i].flight.attempts != 0u64) { return TERMINATION }
+      }
+      if (!balanced(x.cluster) || !sameHistory(ref,finishProgram(x),0u64)) { return TERMINATION }
+      log.note(h.now,x.cluster.round,ref.rows.len,50u64,h.retries,h.copies,h.blocked)
+      log.note(plan.count,h.observed,if (actors) { 1u64 } else { 0u64 },51u64,
+               plan.placement.toU64(),plan.schedule.toU64(),plan.transport.toU64())
+      return HEALTHY
+    }
+    if (elapsedHost(h.now,h.last,SILENCE)) { return TIMEOUT }
+  }
+  CUTOFF
+}
+
+// Two independent schedules per graph. A third pass repeats the second
+// through encoded actor envelopes with the same fault and scheduling tape.
+export fun stress(log: &mut Recorder, seed: U32, mode: U64, mutant: U64): U64 {
+  val p = generatedProgram(seed)
+  val ref = referenceRun(p,CASE_LIMIT)
+  if (!causalInvariants(ref)) { return TERMINATION }
+  nativeInput(log,p,ref)
+  val schedule = if (mode == 0u64) { 0u64 } else { 1u64 }
+  val width = 1u64 + ((seed.toU64()/4u64 + schedule*3u64) % 8u64)
+  // 1 and 2 change observations, 10 drops staged work, 11 alters a
+  // real port input, 12 cuts the budget, 13 loses receipts permanently.
+  val plan = Plan(0u32,seed,width,draw(seed,15u32,schedule).truncU32(),
+    draw(seed,16u32,schedule).truncU32(),draw(seed,17u32,schedule).truncU32(),
+    if (mutant == 13u64) { BLACKHOLE } else { 1023u64 },mutant,
+    if (mutant == 12u64) { 1u64 } else { 131072u64 })
+  simulate(log,p,ref,plan,mode == 2u64)
+}

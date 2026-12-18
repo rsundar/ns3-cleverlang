@@ -1,0 +1,88 @@
+package causalmodel
+import causal.*
+
+// All six possible forward edges on four ordered labels are independent
+// ternary digits: absent, immediate, delayed one tick. Two roots compete
+// with newly emitted children. A context can own several different rules.
+fun dag(code: U64, alias: U64, dynamic: Bool, start: U64): Program {
+  var p = program()
+  var digits = code
+  val contexts = if (alias == 16u64) { 4u64 } else { 2u64 }
+  for (i in 0u64 until contexts) { p.initial.push(i+1u64) }
+  for (src in 0u64 until 4u64) {
+    val ctx = if (alias == 16u64) { src } else { (alias >> src) & 1u64 }
+    p.rules.push(Rule(ctx.truncU32(),3u64,src))
+    for (dst in src+1u64 until 4u64) {
+      val tag = digits % 3u64
+      digits = digits / 3u64
+      if (tag != 0u64) {
+        val guard = if (!dynamic) { ALWAYS } else if (dst == 3u64) { IF_ODD } else { IF_EVEN }
+        p.edges.push(Edge(src.truncU32(),dst.truncU32(),tag-1u64,dst,guard,0u64))
+      }
+    }
+  }
+  p.roots.push(Root(start,0u32,2u64))
+  p.roots.push(Root(start,1u32,7u64))
+  p
+}
+
+// A -> B -> C -> A feedback. An existing same-tick event sets B to ten.
+// Two laps must end with A=35, B=23, C=34.
+fun feedback(start: U64, delay: U64, laps: U64): Program {
+  var p = program()
+  for (i in 0u64 until 3u64) { p.initial.push(0u64) }
+  p.rules.push(Rule(0u32,0u64,1u64))
+  p.rules.push(Rule(1u32,1u64,0u64))
+  p.rules.push(Rule(2u32,1u64,0u64))
+  p.edges.push(Edge(0u32,1u32,0u64,0u64,BEFORE_VISIT,if (laps == 0xffffffffffffffffu64) { laps } else { laps+1u64 }))
+  p.edges.push(Edge(1u32,2u32,delay,0u64,ALWAYS,0u64))
+  p.edges.push(Edge(2u32,0u32,0u64,0u64,ALWAYS,0u64))
+  p.rules.push(Rule(1u32,0u64,0u64))
+  p.roots.push(Root(start,0u32,0u64))
+  p.roots.push(Root(start,3u32,10u64))
+  p
+}
+
+// The second arrival at the join emits the sum to a fifth context.
+// Reversing arrival order changes both its history and the winning parent.
+fun diamond(left: U64, right: U64): Program {
+  var p = program()
+  for (i in 0u32 until 5u32) {
+    p.initial.push(0u64)
+    p.rules.push(Rule(i,1u64,0u64))
+  }
+  p.roots.push(Root(0u64,0u32,1u64))
+  p.edges.push(Edge(0u32,1u32,left,2u64,ALWAYS,0u64))
+  p.edges.push(Edge(0u32,2u32,right,4u64,ALWAYS,0u64))
+  p.edges.push(Edge(1u32,3u32,0u64,0u64,ALWAYS,0u64))
+  p.edges.push(Edge(2u32,3u32,0u64,0u64,ALWAYS,0u64))
+  p.edges.push(Edge(3u32,4u32,0u64,0u64,ON_VISIT,2u64))
+  p
+}
+
+fun chain(limit: U64, start: U64, delay: U64): Program {
+  var p = program()
+  p.initial.push(0u64)
+  p.rules.push(Rule(0u32,0u64,1u64))
+  p.roots.push(Root(start,0u32,0u64))
+  p.edges.push(Edge(0u32,0u32,delay,0u64,BEFORE_VISIT,limit))
+  p
+}
+
+// Encode every binary context sequence and ternary inter-event delay.
+// Each new payload depends on the current cell and incoming payload.
+fun pathProgram(length: U64, owners: U64, gaps: U64, start: U64): Program {
+  var p = program()
+  p.initial.push(5u64)
+  p.initial.push(8u64)
+  var code = gaps
+  for (i in 0u64 until length) {
+    p.rules.push(Rule(((owners >> i) & 1u64).truncU32(),3u64,i))
+    if (i > 0u64) {
+      p.edges.push(Edge((i-1u64).truncU32(),i.truncU32(),code%3u64,7u64,ALWAYS,0u64))
+      code = code/3u64
+    }
+  }
+  p.roots.push(Root(start,0u32,11u64))
+  p
+}

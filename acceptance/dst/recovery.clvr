@@ -1,0 +1,83 @@
+package dst
+
+// Two owners. One parent at worker 0 emits a zero-delay child at 1.
+// One reverse receipt is lost. The idle owner's settlement can race any
+// transfer, including expiry. Each bit denotes a completed action.
+fun doneAt(c: U64, id: U64): Bool = (c & (1u64 << id)) != 0u64
+
+fun recoverableStep(c: U64, a: U64): Bool {
+  if (a >= 28u64 || doneAt(c,a)) { return false }
+  if (a <= 1u64) { return true }                       // report
+  if (a <= 3u64) { return doneAt(c,a-2u64) }          // head edge
+  if (a == 4u64) { return doneAt(c,2u64) && doneAt(c,3u64) }
+  if (a == 5u64 || a == 7u64) { return doneAt(c,4u64) } // callback, idle seal
+  if (a == 6u64) { return doneAt(c,5u64) }             // producer seal
+  if (a <= 9u64) { return doneAt(c,a-2u64) }           // seal edges
+  if (a == 10u64) { return doneAt(c,7u64) }            // idle settlement
+  if (a == 11u64) { return doneAt(c,8u64) && doneAt(c,9u64) }
+  if (a <= 13u64) { return doneAt(c,11u64) }           // send data, manifest
+  if (a <= 15u64) { return doneAt(c,a-2u64) }          // receive
+  if (a == 16u64) { return doneAt(c,14u64) && doneAt(c,15u64) }
+  // ACK in flight, drop, expiry/reissue, delivery, settlement
+  if (a <= 20u64) { return doneAt(c,a-1u64) }
+  if (a == 21u64) { return doneAt(c,20u64) && doneAt(c,10u64) }
+  if (a <= 23u64) { return doneAt(c,21u64) }
+  if (a <= 25u64) { return doneAt(c,a-2u64) }
+  if (a == 26u64) { return doneAt(c,24u64) && doneAt(c,25u64) }
+  doneAt(c,26u64)
+}
+
+fun recoveryInvariant(c: U64): Bool =
+  (!doneAt(c,4u64) || (doneAt(c,2u64) && doneAt(c,3u64))) &&
+  (!doneAt(c,11u64) || (doneAt(c,8u64) && doneAt(c,9u64))) &&
+  (!doneAt(c,16u64) || (doneAt(c,14u64) && doneAt(c,15u64))) &&
+  (!doneAt(c,19u64) || doneAt(c,18u64)) &&
+  (!doneAt(c,20u64) || doneAt(c,19u64)) &&
+  (!doneAt(c,21u64) || (doneAt(c,10u64) && doneAt(c,20u64))) &&
+  (!doneAt(c,26u64) || (doneAt(c,21u64) && doneAt(c,24u64) && doneAt(c,25u64))) &&
+  (!doneAt(c,27u64) || doneAt(c,26u64))
+
+// Exact keys, no hash collisions. More states than the bound is a failure.
+fun recoveryCuts(): Buf<U64> {
+  var q = Buf<U64>()
+  q.push(0u64)
+  for (i in 0u64 until 128u64) {
+    if (i >= q.len) { break }
+    val c = q[i]
+    for (a in 0u64 until 28u64) {
+      if (recoverableStep(c,a)) {
+        val next = c | (1u64 << a)
+        var fresh = true
+        for (j in 0u64 until q.len) { if (q[j] == next) { fresh = false; break } }
+        if (fresh) { q.push(next) }
+      }
+    }
+  }
+  q
+}
+
+fun recoveryGraph(): Bool {
+  val cuts = recoveryCuts()
+  if (cuts.len != 68u64) { return false }
+  var edges = 0u64
+  var ends = 0u64
+  for (i in 0u64 until cuts.len) {
+    val c = cuts[i]
+    if (!recoveryInvariant(c)) { return false }
+    var blocked = true
+    for (a in 0u64 until 28u64) {
+      if (recoverableStep(c,a)) {
+        if ((c | (1u64 << a)) <= c) { return false }
+        edges = edges + 1u64
+        blocked = false
+      }
+    }
+    if (blocked) {
+      if (c != 0xfffffffu64) { return false }
+      ends = ends + 1u64
+    }
+  }
+  ends == 1u64 && edges == 113u64
+}
+
+law bounded_recovery_progress(): recoveryGraph() proof by decide

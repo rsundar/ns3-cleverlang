@@ -9,9 +9,14 @@ import subprocess
 import tempfile
 import sys
 
+from causal.check import check_causal
+from causal.stress import check_stress
+from faults.check import FIXED, check_faults, scenario as fault_scenario
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "actors"))
 CLEVER = os.environ.get("CLEVER") or shutil.which("clever") or str(Path.home() / ".clever/bin/clever")
+
 PROFILES = ("fixture", "grid", "random")
 FIXTURE = b"0 0\n"
 
@@ -143,6 +148,9 @@ def verify(tmp, replay, steps=False, scenario=None):
         if not steps:
             prove(tmp)
             check_waves(tmp)
+            check_faults(tmp, CLEVER, wave_proofs)
+            check_causal(tmp, CLEVER, wave_proofs)
+            check_stress(tmp, CLEVER)
             from conformance.check import check_actors
             check_actors(tmp, CLEVER)
         corpus = FIXTURE + b"".join(f"1 {i}\n".encode() for i in range(729))
@@ -182,12 +190,43 @@ if __name__ == "__main__":
     actions.add_argument("--actors", action="store_true", help="verify the general distributed actor runtime")
     actions.add_argument("--actor-scenario", help="replay one virtual actor tape")
     actions.add_argument("--waves", action="store_true", help="verify Phase 3 virtual wave scheduling")
+    actions.add_argument("--stress", action="store_true", help="compare causal graphs under faults, actor delivery and pthread execution")
+    parser.add_argument("--stress-start", type=int, help="first unsigned 32-bit graph seed")
+    parser.add_argument("--stress-count", type=int, help="consecutive graphs (default 256)")
+    parser.add_argument("--stress-tsan", action="store_true", help="also build and run with ThreadSanitizer")
+    actions.add_argument("--causal", action="store_true", help="verify Phase 4E graphs and finite equivalence (requires Lean)")
+    actions.add_argument("--faults", action="store_true", help="verify Phase 4 recovery and progress")
+    parser.add_argument("--fault-seed", type=int, help="change placement, scheduling and transport streams")
+    actions.add_argument("--fault-case", choices=sorted(FIXED), help="run a named fault scenario")
+    actions.add_argument("--fault-replay", type=Path, help="check every recorded fault transition")
+    parser.add_argument("--record", type=Path, help="save the selected fault case or first actor stress tape")
+    parser.add_argument("--minimize", action="store_true", help="reduce a failing fault case")
     actions.add_argument("--steps", action="store_true", help="run the Phase 2 baseline and corpus")
     actions.add_argument("--scenario", help="show a named virtual host trace")
     actions.add_argument("--replay", nargs=2, metavar=("PROFILE", "SEED"))
     with tempfile.TemporaryDirectory(prefix="ns3-dst-") as path:
         args = parser.parse_args()
-        if args.waves:
+        if args.minimize and not args.fault_case:
+            parser.error("--minimize requires --fault-case")
+        if args.record and not (args.fault_case or args.stress):
+            parser.error("--record requires --fault-case or --stress")
+        if not args.stress and (args.stress_start is not None or args.stress_count is not None or args.stress_tsan):
+            parser.error("--stress-start, --stress-count and --stress-tsan require --stress")
+        if args.fault_seed is not None and not args.faults:
+            parser.error("--fault-seed requires --faults")
+        if args.stress:
+            start = args.stress_start or 0
+            count = 256 if args.stress_count is None else args.stress_count
+            if not (0 <= start < start + count <= 2**32):
+                parser.error("expected a nonempty range of unsigned 32-bit graph seeds")
+            check_stress(Path(path), CLEVER, start, count, args.stress_tsan, args.record)
+        elif args.causal:
+            check_causal(Path(path), CLEVER, wave_proofs, require_lean=True)
+        elif args.faults:
+            check_faults(Path(path), CLEVER, wave_proofs, args.fault_seed or 0)
+        elif args.fault_case or args.fault_replay:
+            fault_scenario(Path(path), CLEVER, args.fault_case, args.fault_replay, args.record, args.minimize)
+        elif args.waves:
             check_waves(Path(path))
         elif args.actors or args.actor_scenario:
             from conformance.check import check_actors

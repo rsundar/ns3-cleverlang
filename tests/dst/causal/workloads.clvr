@@ -1,0 +1,63 @@
+package causaltest
+import causal.*
+import causalmodel.*
+import waves.*
+import ns3events.*
+import dst.mix
+
+const CASE_LIMIT: U64 = 4096u64
+
+// Independent, addressable draws. A retry or scheduling decision can never
+// change the generated graph, and changing placement cannot change its rules.
+fun draw(seed: U32, stream: U32, index: U64): U64 =
+  mix(seed ^ (stream *% 0x9e3779b9u32) ^ (index.truncU32() *% 0x85ebca6bu32)).toU64()
+
+private fun gap(seed: U32, i: U64): U64 {
+  val v = draw(seed,8u32,i)
+  if (seed % 4u32 == 0u32 || v % 3u64 == 0u64) { return 0u64 }
+  if (seed % 4u32 == 2u32) { return (1u64 << (v % 40u64)) }
+  v % 7u64
+}
+
+// Parallel pipelines contend for shared cells. Each main-line event
+// continues, may fork to a common sink, and the midpoint can loop back
+// twice across ALL roots. The sink emits once, on its second arrival.
+fun generatedProgram(seed: U32): Program {
+  var p = program()
+  val n = 10u64 + draw(seed,1u32,0u64) % 15u64
+  val contexts = 3u64 + draw(seed,2u32,0u64) % 14u64
+  val roots = 6u64 + draw(seed,3u32,0u64) % 13u64
+  val start = if (seed % 4u32 == 3u32) { MAX_TICK - 1024u64 }
+    else { draw(seed,4u32,0u64) }
+  for (i in 0u64 until contexts) { p.initial.push(draw(seed,5u32,i)) }
+  for (i in 0u64 until n) {
+    val ctx = if (i < 2u64) { i } else { draw(seed,6u32,i) % (contexts-1u64) }
+    p.rules.push(Rule(ctx.truncU32(),draw(seed,7u32,i) | 1u64,draw(seed,9u32,i)))
+    val src = i.truncU32()
+    p.edges.push(Edge(src,src + 1u32,gap(seed,i),draw(seed,10u32,i),ALWAYS,0u64))
+    val guard = if (i == 0u64) { ALWAYS } else if (i % 2u64 == 0u64) { IF_EVEN } else { IF_ODD }
+    p.edges.push(Edge(src,n.truncU32(),gap(seed,i+n),draw(seed,11u32,i),guard,0u64))
+    if (i == n/2u64) {
+      p.edges.push(Edge(src,0u32,gap(seed,2u64*n),0u64,BEFORE_VISIT,3u64))
+    }
+  }
+  p.rules.push(Rule((contexts-1u64).truncU32(),3u64,1u64))
+  p.rules.push(Rule(0u32,5u64,0u64))
+  p.edges.push(Edge(n.truncU32(),(n+1u64).truncU32(),0u64,0u64,ON_VISIT,2u64))
+  for (i in 0u64 until roots) {
+    // Earlier registration at a later time, ties, and simultaneous owners.
+    val t = if (i == 0u64) { start+9u64 } else if (i < 5u64) { start }
+      else { start + gap(seed,i+100u64) }
+    val label = if (i < 3u64) { 0u64 } else { draw(seed,12u32,i) % (n/2u64) }
+    p.roots.push(Root(t,label.truncU32(),draw(seed,13u32,i)))
+  }
+  p
+}
+
+fun assigned(n: U64, count: U64, seed: U32): Buf<U64> {
+  var ids = Buf<U64>()
+  for (i in 0u64 until n) {
+    ids.push(if (i < 2u64) { i % count } else { draw(seed,14u32,i) % count })
+  }
+  ids
+}

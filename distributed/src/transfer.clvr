@@ -150,6 +150,12 @@ fun exchangeWave(s: &mut Cluster, reverse: Bool): Bool {
 }
 
 fun exchangeUsing(s: &mut Cluster, reverse: Bool, bus: &mut ActorBus): Bool {
+  stageTransfers(s,reverse,bus) && commitWave(s)
+}
+
+// Hosts recording lineage need to inspect the validated, rank-ordered
+// staging buffer before commit retires it.
+fun stageTransfers(s: &mut Cluster, reverse: Bool, bus: &mut ActorBus): Bool {
   if (!bus.direct && bus.peers.len != s.workers.len) { return false }
   if (!beginTransfers(s)) { return false }
   for (i in 0u64 until s.links.len) {
@@ -162,5 +168,5 @@ fun exchangeUsing(s: &mut Cluster, reverse: Bool, bus: &mut ActorBus): Bool {
     if (reverse && !pumpTransfer(s,bus,lane,MANIFEST)) { return false }
     if (!sendTransfer(s,lane,RECEIPT) || !pumpTransfer(s,bus,lane,RECEIPT)) { return false }
   }
-  commitWave(s)
+  true
 }

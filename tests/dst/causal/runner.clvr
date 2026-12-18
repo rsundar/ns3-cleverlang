@@ -1,0 +1,104 @@
+package causaltest
+import causal.*
+import causalmodel.*
+import waves.*
+import faulttest.*
+import eventruntime.*
+import ns3events.*
+
+@limits(heap = 2048 MiB)
+
+// Exercise the same bounded lanes, control credits, tree deliveries and
+// retry timers as Phase 4. The virtual host cannot inspect the reference.
+private fun recover(log: &mut Recorder, p: &Program, count: U64, mapping: U64, seed: U64): History {
+  var x = startProgram(p,placement(p.initial.len,count,mapping),count,64u64,seed+1u64,1u64)
+  x.cluster.deferred = true
+  val plan = Plan(0u32,0u32,count,mapping.truncU32(),seed.truncU32(),
+                  (seed *% 2654435761u64).truncU32(),1023u64,0u64,4096u64)
+  var h = hostFor(x.cluster,plan)
+  for (j in 0u64 until plan.budget) {
+    h.now = j+1u64
+    val salt = (seed +% j *% 1103515245u64) ^ (j >> 2u64)
+    h.noise = salt ^ plan.transport.toU64()
+    val round = x.cluster.round
+    if (x.cluster.phase == EXCHANGING) {
+      if (routes(x.cluster,h,log,salt) != HEALTHY) { break }
+    } else {
+      for (i in 0u64 until count) {
+        val id = rotated(i,count,salt)
+        if (id != 0u64 || h.now > 5u64) {
+          if (x.cluster.phase == REPORTING && !published(x.cluster,HEADS,id)) {
+            if (!report(x.cluster,id,round)) { return finishProgram(x) }
+          } else if (x.cluster.phase == RUNNING && !published(x.cluster,SEALS,id)) {
+            val r = dispatchEvent(x.cluster,id,round)
+            if (r == NO_RANK) {
+              if (!sealWave(x.cluster,id,round)) { return finishProgram(x) }
+            } else if (!applyRule(p,x,id,r)) { return finishProgram(x) }
+          }
+        }
+      }
+    }
+    if (summaries(x.cluster,h,log,salt) != HEALTHY) { break }
+    if (x.cluster.phase == REPORTING) {
+      if (grantProgram(x) && x.cluster.phase == DRAINED) {
+        if (h.retries == 0u64 || h.copies == 0u64 ||
+            (h.observed & LOSE_ACK) == 0u64 || (h.observed & LOSE_SUMMARY) == 0u64) {
+          x.trace.status = BAD_STEP
+        }
+        return finishProgram(x)
+      }
+    } else if (x.cluster.phase == RUNNING) { beginTransfers(x.cluster) }
+    else if (x.cluster.phase == EXCHANGING) {
+      if (commitProgram(x) && h.old.attempts > 0u64) {
+        if (acceptFlight(x.cluster,h.old) != REJECTED ||
+            retryFlight(x.cluster,h.old,h.now) != OBSOLETE) { x.trace.status = BAD_STEP; break }
+      }
+    } else { break }
+  }
+  finishProgram(x)
+}
+
+export fun recoveredGraphs(log: &mut Recorder): U64 {
+  var total = 0u64
+  for (code in 0u64 until 729u64) {
+    for (mode in 0u64 until 2u64) {
+      val p = dag(code,if (mode == 0u64) { 16u64 } else { code % 16u64 },mode == 1u64,5u64)
+      val expected = referenceRun(p,64u64)
+      if (expected.rows.len > p.roots.len) {
+        for (layout in 0u64 until 4u64) {
+          val h = recover(log,p,4u64,layout*57u64,code*8u64+mode*4u64+layout)
+          if (!sameHistory(expected,h,0u64)) { return 1000000u64+total }
+          total = total + 1u64
+        }
+      }
+    }
+  }
+  for (delay in 0u64 until 3u64) {
+    val p = feedback(0u64,delay,9u64)
+    val expected = referenceRun(p,64u64)
+    for (map in 0u64 until 27u64) {
+      val h = recover(log,p,3u64,map,delay*27u64+map)
+      if (!sameHistory(expected,h,0u64)) { return 2000000u64+total }
+      total = total+1u64
+    }
+    for (right in 0u64 until 3u64) {
+      val join = diamond(delay,right)
+      val reference = referenceRun(join,64u64)
+      for (map in 0u64 until 32u64) {
+        val h = recover(log,join,2u64,map,delay*96u64+right*32u64+map)
+        if (!sameHistory(reference,h,0u64)) { return 3000000u64+total }
+        total = total+1u64
+      }
+    }
+  }
+  total
+}
+
+export fun sweep(dynamic: Bool): U64 = exhaustiveDags(dynamic)
+export fun shortPaths(): U64 = allShortChains()
+export fun loopRuns(): U64 = cyclesAndJoins()
+export fun deep(): U64 = longChains()
+export fun controls(): U64 {
+  if (!boundaries() || !duplicateSiblings()) { return 0u64 }
+  mutations()
+}

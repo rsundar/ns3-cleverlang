@@ -1,0 +1,124 @@
+package faulttest
+import waves.*
+import dst.*
+import eventruntime.*
+
+// Replay an actual cross-owner zero-delay emission. ACK loss removes
+// the wire copy, leaving the control credit and retry timer outstanding.
+data Wire(val timer: Flight, val present: Bool)
+
+private fun forward(s: &mut Cluster, gate: U64, node: U64): Bool =
+  acceptFlight(s,managerFlight(s,gate,node,0u64)) == ACCEPTED
+
+private fun executeEdge(s: &mut Cluster, w: &mut Wire, a: U64): Bool {
+  if (a <= 1u64) { return report(s,a,0u64) }
+  if (a <= 3u64) { return forward(s,HEADS,a) }
+  if (a == 4u64 || a == 26u64) { return grantWave(s) }
+  if (a == 5u64) {
+    return dispatchEvent(s,0u64,0u64) == 0u64 &&
+      emitChild(s,0u64,0u64,0u64,Event(5u64,1u32,2u32,7u64)) && finishEvent(s,0u64,0u64,0u64)
+  }
+  if (a <= 7u64) { return sealWave(s,a-6u64,0u64) }
+  if (a <= 9u64) { return forward(s,SEALS,a-6u64) }
+  if (a == 10u64) { return forward(s,SETTLED,3u64) }
+  if (a == 11u64) { return beginTransfers(s) }
+  if (a <= 13u64) { return sendTransfer(s,0u64,a-11u64) }
+  if (a <= 15u64) { return deliverTransfer(s,0u64,a-13u64) }
+  if (a == 16u64) {
+    if (!sendTransfer(s,0u64,RECEIPT)) { return false }
+    w.timer = packetFlight(s,0u64,RECEIPT,9u64)
+    w.present = true
+    return true
+  }
+  if (a == 17u64) {
+    if (!w.present) { return false }
+    w.present = false
+    return retryFlight(s,w.timer,12u64) == RETRY_WAIT
+  }
+  if (a == 18u64) {
+    val original = w.timer.packet
+    if (w.present || retryFlight(s,w.timer,13u64) != RETRANSMIT) { return false }
+    w.present = true
+    return w.timer.packet == original
+  }
+  if (a == 19u64) {
+    if (!w.present || acceptFlight(s,w.timer) != ACCEPTED) { return false }
+    w.present = false
+    return acceptFlight(s,w.timer) == DUPLICATE && retryFlight(s,w.timer,99u64) == OBSOLETE
+  }
+  if (a == 20u64) { return forward(s,SETTLED,2u64) }
+  if (a == 21u64) {
+    return commitWave(s) && acceptFlight(s,w.timer) == REJECTED &&
+      retryFlight(s,w.timer,99u64) == OBSOLETE
+  }
+  if (a <= 23u64) { return report(s,a-22u64,1u64) }
+  if (a <= 25u64) { return forward(s,HEADS,a-22u64) }
+  dispatchEvent(s,1u64,1u64) == 1u64 && finishEvent(s,1u64,1u64,1u64)
+}
+
+private fun countIf(b: Bool): U64 = if (b) { 1u64 } else { 0u64 }
+
+private fun inspectCut(s: &Cluster, w: &Wire, c: U64): Bool {
+  val committed = doneAt(c,21u64)
+  val phase = if (committed) { if (doneAt(c,26u64)) { RUNNING } else { REPORTING } }
+    else if (doneAt(c,11u64)) { EXCHANGING } else if (doneAt(c,4u64)) { RUNNING } else { REPORTING }
+  if (s.phase != phase || s.round != countIf(committed) || s.tick != 5u64 * countIf(doneAt(c,4u64)) ||
+      s.completed != countIf(doneAt(c,5u64)) + countIf(doneAt(c,27u64)) ||
+      s.ledger.len != 1u64 + countIf(committed) ||
+      s.staged.len != countIf(!committed && doneAt(c,14u64)) ||
+      s.workers[0u64].owed != countIf(doneAt(c,5u64) && !doneAt(c,19u64)) ||
+      w.present != ((doneAt(c,16u64) && !doneAt(c,17u64)) || (doneAt(c,18u64) && !doneAt(c,19u64))) ||
+      w.timer.attempts != countIf(doneAt(c,16u64)) + countIf(doneAt(c,18u64))) { return false }
+  if (committed && s.ledger[1u64] != Event(5u64,1u32,2u32,7u64)) { return false }
+  if (!committed && doneAt(c,5u64)) {
+    if (s.links.len != 1u64 || s.links[0u64].received != countIf(doneAt(c,14u64)) ||
+        s.links[0u64].expected != countIf(doneAt(c,15u64)) ||
+        s.links[0u64].acknowledged != doneAt(c,19u64) ||
+        s.links[0u64].issued != countIf(doneAt(c,12u64)) ||
+        outstanding(s,w.timer) != (doneAt(c,16u64) && !doneAt(c,19u64))) { return false }
+  } else if (s.links.len != 0u64) { return false }
+  for (id in 0u64 until 2u64) {
+    val base = if (committed) { 22u64 } else { 0u64 }
+    val edge = if (id == 0u64) { 20u64 } else { 10u64 }
+    if (published(s,HEADS,id) != doneAt(c,base+id) ||
+        published(s,SEALS,id) != (!committed && doneAt(c,6u64+id)) ||
+        published(s,SETTLED,id) != (!committed && doneAt(c,if (id == 0u64) { 19u64 } else { 7u64 })) ||
+        ((branchAt(s,HEADS,1u64).mask & (id+1u64)) != 0u64) != doneAt(c,base+2u64+id) ||
+        ((branchAt(s,SEALS,1u64).mask & (id+1u64)) != 0u64) != (!committed && doneAt(c,8u64+id)) ||
+        ((branchAt(s,SETTLED,1u64).mask & (id+1u64)) != 0u64) != (!committed && doneAt(c,edge))) { return false }
+  }
+  true
+}
+
+private fun replayCut(c: U64, op: U64): Bool {
+  var ids = Buf<U64>()
+  ids.push(0u64)
+  ids.push(1u64)
+  var s = cluster(ids,2u64,2u64)
+  s.deferred = true
+  var w = Wire(packetFlight(s,0u64,RECEIPT,0u64),false)
+  if (!rootEvent(s,Event(5u64,0u32,1u32,7u64)) || !closeRoots(s)) { return false }
+  for (a in 0u64 until 28u64) {
+    if (doneAt(c,a) && !executeEdge(s,w,a)) { return false }
+  }
+  if (!inspectCut(s,w,c)) { return false }
+  if (s.phase == REPORTING && !recoverableStep(c,4u64) && !recoverableStep(c,26u64) && grantWave(s)) { return false }
+  if (s.phase == RUNNING && !recoverableStep(c,11u64) && beginTransfers(s)) { return false }
+  if (s.phase == EXCHANGING && !recoverableStep(c,21u64) && commitWave(s)) { return false }
+  executeEdge(s,w,op) && inspectCut(s,w,c | (1u64 << op))
+}
+
+export fun exploreRecovery(): U64 {
+  val cuts = recoveryCuts()
+  var edges = 0u64
+  for (i in 0u64 until cuts.len) {
+    val c = cuts[i]
+    for (op in 0u64 until 28u64) {
+      if (recoverableStep(c,op)) {
+        if (!replayCut(c,op)) { return 10000000000u64 + c * 100u64 + op }
+        edges = edges + 1u64
+      }
+    }
+  }
+  cuts.len * 1000u64 + edges
+}

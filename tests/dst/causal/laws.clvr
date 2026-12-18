@@ -1,0 +1,59 @@
+package causaltest
+import causalmodel.*
+import causal.*
+import waves.*
+import ns3events.*
+import eventruntime.*
+
+law causal_time(t: U64, d: U64):
+  ns3Target(t,d) == EMPTY || (ns3Target(t,d) >= t && ns3Target(t,d) <= MAX_TICK)
+  proof by bv
+
+law zero_delay_only(t: U64, d: U64):
+  t > MAX_TICK || ((ns3Target(t,d) == t) == (d == 0u64))
+  proof by bv
+
+law translated_child(t: U64, d: U64, shift: U64):
+  ns3Target(t,d) == EMPTY || shift > MAX_TICK -% ns3Target(t,d) ||
+  ns3Target(t +% shift,d) == ns3Target(t,d) +% shift
+  proof by bv
+
+law shift_preserves_order(a: U64, b: U64, shift: U64):
+  a > MAX_TICK || b > MAX_TICK || shift > MAX_TICK -% a || shift > MAX_TICK -% b ||
+  ((a < b) == (a +% shift < b +% shift) && (a == b) == (a +% shift == b +% shift))
+  proof by bv
+
+law parity_partition(value: U64, visit: U64):
+  enabledEdge(IF_ODD,0u64,value,visit) != enabledEdge(IF_EVEN,0u64,value,visit)
+  proof by bv
+
+law join_once(first: U64, second: U64, n: U64):
+  first == second || !enabledEdge(ON_VISIT,n,0u64,first) || !enabledEdge(ON_VISIT,n,0u64,second)
+  proof by bv
+
+law finite_feedback_counter(v: U64, bound: U64):
+  !enabledEdge(BEFORE_VISIT,bound,0u64,v) ||
+  (v +% 1u64 <= bound && bound -% (v +% 1u64) < bound -% v)
+  proof by bv
+
+law distinct_children_ordered(p: U64, i: U64, q: U64, j: U64):
+  (p == q && i == j) || (precedesChild(p,i,q,j) != precedesChild(q,j,p,i))
+  proof by bv
+
+law exact_target(t: U64, d: U64):
+  ((ns3Target(t,d) != EMPTY) == (t <= MAX_TICK && d <= MAX_TICK -% t)) &&
+  (ns3Target(t,d) == EMPTY || ns3Target(t,d) == t +% d)
+  proof by bv
+
+law causal_order_transitive(p: U64, i: U64, q: U64, j: U64, r: U64, k: U64):
+  !precedesChild(p,i,q,j) || !precedesChild(q,j,r,k) || precedesChild(p,i,r,k)
+  proof by bv
+
+law causal_order_irreflexive(p: U64, i: U64):
+  !precedesChild(p,i,p,i)
+  proof by bv
+
+law child_follows_parent(t: U64, d: U64, parent: U64, child: U64):
+  ns3Target(t,d) == EMPTY || child <= parent ||
+  precedesChild(t,parent,ns3Target(t,d),child)
+  proof by bv

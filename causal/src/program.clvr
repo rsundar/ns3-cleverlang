@@ -1,0 +1,251 @@
+package causal
+import waves.*
+import ns3events.*
+import eventruntime.*
+
+// Labels index reusable instructions. An execution has a separate unique
+// identity (its ledger rank). All instructions for one context share a cell.
+const ALWAYS: U64 = 0u64
+const ON_VISIT: U64 = 1u64
+const BEFORE_VISIT: U64 = 2u64
+const IF_VALUE: U64 = 3u64
+const IF_ODD: U64 = 4u64
+const IF_EVEN: U64 = 5u64
+data Rule(val ctx: U32, val scale: U64, val bias: U64)
+data Edge(val src: U32, val dst: U32, val delay: U64, val offset: U64,
+          val guard: U64, val arg: U64)
+data Root(val tick: U64, val label: U32, val payload: U64)
+data Program(val initial: Buf<U64>, val rules: Buf<Rule>, val edges: Buf<Edge>, val roots: Buf<Root>)
+
+fun program(): Program = Program(Buf<U64>(),Buf<Rule>(),Buf<Edge>(),Buf<Root>())
+
+fun updateValue(before: U64, scale: U64, bias: U64, input: U64): U64 =
+  before *% scale +% input +% bias
+
+fun enabledEdge(guard: U64, arg: U64, value: U64, visit: U64): Bool =
+  guard == ALWAYS || (guard == ON_VISIT && visit == arg) ||
+  (guard == BEFORE_VISIT && visit < arg) || (guard == IF_VALUE && value == arg) ||
+  (guard == IF_ODD && value % 2u64 == 1u64) || (guard == IF_EVEN && value % 2u64 == 0u64)
+
+fun validProgram(p: &Program): Bool {
+  for (i in 0u64 until p.rules.len) {
+    if (p.rules[i].ctx.toU64() >= p.initial.len) { return false }
+  }
+  for (i in 0u64 until p.edges.len) {
+    val e = p.edges[i]
+    if (e.src.toU64() >= p.rules.len || e.dst.toU64() >= p.rules.len || e.guard > IF_EVEN) { return false }
+  }
+  for (i in 0u64 until p.roots.len) {
+    if (p.roots[i].label.toU64() >= p.rules.len || p.roots[i].tick > MAX_TICK) { return false }
+  }
+  true
+}
+
+// Greatest fixed point of "has a mandatory zero-delay successor". Only
+// fail if execution actually reaches such a rule. A guarded cycle can stop.
+// Peel sinks using reverse links. Each rule and edge is visited O(1) times.
+fun mandatoryLoop(p: &Program): Buf<Bool> {
+  var live = Buf<Bool>()
+  var degree = Buf<U64>()
+  var incoming = Buf<U64>()
+  var link = Buf<U64>()
+  var sinks = Buf<U64>()
+  for (i in 0u64 until p.rules.len) {
+    live.push(true)
+    degree.push(0u64)
+    incoming.push(NO_RANK)
+  }
+  for (i in 0u64 until p.edges.len) {
+    val e = p.edges[i]
+    val dst = e.dst.toU64()
+    link.push(incoming[dst])
+    if (e.guard == ALWAYS && e.delay == 0u64) {
+      incoming[dst] = i
+      degree[e.src.toU64()] = degree[e.src.toU64()] + 1u64
+    }
+  }
+  for (i in 0u64 until p.rules.len) {
+    if (degree[i] == 0u64) { sinks.push(i) }
+  }
+  for (i in 0u64 until p.rules.len) {
+    if (i == sinks.len) { break }
+    val dst = sinks[i]
+    live[dst] = false
+    var edge = incoming[dst]
+    for (j in 0u64 until p.edges.len) {
+      if (edge == NO_RANK) { break }
+      val src = p.edges[edge].src.toU64()
+      degree[src] = degree[src] - 1u64
+      if (degree[src] == 0u64) { sinks.push(src) }
+      edge = link[edge]
+    }
+  }
+  live
+}
+
+// Reverse insertion keeps each source's edges in declaration order.
+data Index(val head: Buf<U64>, val link: Buf<U64>)
+private fun indexed(p: &Program): Index {
+  var head = Buf<U64>()
+  var link = Buf<U64>()
+  for (i in 0u64 until p.rules.len) { head.push(NO_RANK) }
+  for (i in 0u64 until p.edges.len) { link.push(NO_RANK) }
+  for (k in 0u64 until p.edges.len) {
+    val i = p.edges.len - 1u64 - k
+    val src = p.edges[i].src.toU64()
+    link[i] = head[src]
+    head[src] = i
+  }
+  Index(head,link)
+}
+
+const PASS: U64 = 0u64
+const MALFORMED: U64 = 1u64
+const TIME_RANGE: U64 = 2u64
+const UNBOUNDED_ZERO: U64 = 3u64
+const REGISTRATION_LIMIT: U64 = 4u64
+const BAD_STEP: U64 = 5u64
+const NOT_DRAINED: U64 = 6u64
+
+data Cell(val value: U64, val visits: U64, val previous: U64)
+data Observation(val prior: U64, val value: U64, val previous: U64,
+                 val visit: U64, val children: U64, val depth: U64)
+// Both buffers are indexed by registration rank. Previous links preserve
+// actual context order, even for indistinguishable payloads.
+data History(val status: U64, val births: Buf<Child>, val rows: Buf<Observation>, val cells: Buf<Cell>)
+fun history(p: &Program): History {
+  var cells = Buf<Cell>()
+  for (i in 0u64 until p.initial.len) { cells.push(Cell(p.initial[i],0u64,NO_RANK)) }
+  History(PASS,Buf<Child>(),Buf<Observation>(),cells)
+}
+
+fun rememberBirth(h: &mut History, birth: Child) {
+  h.births.push(birth)
+  h.rows.push(Observation(0u64,0u64,NO_RANK,0u64,0u64,0u64))
+}
+
+data Execution(val cluster: Cluster, val trace: History, val loops: Buf<Bool>, val edges: Index, val depth: U64)
+
+fun startProgram(p: &Program, owners: Buf<U64>, workers: U64, budget: U64,
+                 runId: U64, epoch: U64): Execution {
+  var h = history(p)
+  var s = clusterSession(owners,workers,budget,runId,epoch)
+  if (s.phase != ROOTS || s.placement.len != p.initial.len || !validProgram(p)) {
+    s.phase = ABORTED
+    h.status = MALFORMED
+    return Execution(s,h,Buf<Bool>(),Index(Buf<U64>(),Buf<U64>()),0u64)
+  }
+  val loops = mandatoryLoop(p)
+  for (i in 0u64 until p.roots.len) {
+    val r = p.roots[i]
+    val e = Event(r.tick,p.rules[r.label.toU64()].ctx,r.label,r.payload)
+    if (!rootEvent(s,e)) {
+      h.status = REGISTRATION_LIMIT
+      return Execution(s,h,loops,indexed(p),0u64)
+    }
+    rememberBirth(h,Child(NO_RANK,i,e))
+  }
+  closeRoots(s)
+  Execution(s,h,loops,indexed(p),0u64)
+}
+
+private fun failRun(x: &mut Execution, status: U64): Bool {
+  x.trace.status = status
+  abortRecovery(x.cluster)
+  false
+}
+
+fun grantProgram(x: &mut Execution): Bool {
+  val old = x.cluster.tick
+  if (!grantWave(x.cluster)) { return false }
+  if (x.cluster.phase == RUNNING) {
+    x.depth = if (x.cluster.round > 0u64 && old == x.cluster.tick) { x.depth + 1u64 } else { 0u64 }
+  }
+  true
+}
+
+// Execute only the selected owner's active callback. No remote state reads.
+fun applyRule(p: &Program, x: &mut Execution, owner: U64, rank: U64): Bool {
+  if (owner >= x.cluster.workers.len || rank >= x.trace.rows.len ||
+      x.cluster.phase != RUNNING || x.cluster.workers[owner].active != rank ||
+      x.trace.rows[rank].visit != 0u64) { return failRun(x,BAD_STEP) }
+  val event = x.cluster.ledger[rank]
+  val label = event.label.toU64()
+  val ctx = event.context.toU64()
+  if (event != x.trace.births[rank].event || event.tick != x.cluster.tick ||
+      x.cluster.placement[ctx] != owner) { return failRun(x,BAD_STEP) }
+  if (x.loops[label]) { return failRun(x,UNBOUNDED_ZERO) }
+  val rule = p.rules[label]
+  val old = x.trace.cells[ctx]
+  val value = updateValue(old.value,rule.scale,rule.bias,event.payload)
+  val visit = old.visits + 1u64
+  var ordinal = 0u64
+  var edge = x.edges.head[label]
+  for (i in 0u64 until p.edges.len) {
+    if (edge == NO_RANK) { break }
+    val e = p.edges[edge]
+    edge = x.edges.link[edge]
+    if (enabledEdge(e.guard,e.arg,value,visit)) {
+      val tick = ns3Target(event.tick,e.delay)
+      if (tick == EMPTY) { return failRun(x,TIME_RANGE) }
+      val child = Event(tick,p.rules[e.dst.toU64()].ctx,e.dst,value +% e.offset)
+      if (!emitChild(x.cluster,owner,x.cluster.round,rank,child)) { return failRun(x,REGISTRATION_LIMIT) }
+      ordinal = ordinal + 1u64
+    }
+  }
+  x.trace.cells[ctx] = Cell(value,visit,rank)
+  x.trace.rows[rank] = Observation(old.value,value,old.previous,visit,ordinal,x.depth)
+  if (!finishEvent(x.cluster,owner,x.cluster.round,rank)) { return failRun(x,BAD_STEP) }
+  true
+}
+
+fun commitProgram(x: &mut Execution): Bool {
+  if (x.cluster.phase != EXCHANGING || !readyMask(branchAt(x.cluster,SETTLED,1u64).mask)) { return false }
+  for (i in 0u64 until x.cluster.staged.len) {
+    val c = x.cluster.staged[i]
+    if (c.parent >= x.cluster.ledger.len || x.trace.rows[c.parent].visit == 0u64 ||
+        x.cluster.ledger[c.parent].tick != x.cluster.tick ||
+        c.ordinal >= x.trace.rows[c.parent].children) { return failRun(x,BAD_STEP) }
+    if (i > 0u64) {
+      val prev = x.cluster.staged[i-1u64]
+      if (!precedesChild(prev.parent,prev.ordinal,c.parent,c.ordinal)) { return failRun(x,BAD_STEP) }
+    }
+    rememberBirth(x.trace,c)
+  }
+  if (!commitWave(x.cluster)) { return failRun(x,BAD_STEP) }
+  true
+}
+
+fun finishProgram(x: &mut Execution): History {
+  if (x.trace.status == PASS && (x.cluster.phase != DRAINED ||
+      x.cluster.completed != x.trace.rows.len || x.cluster.ledger.len != x.trace.births.len ||
+      x.cluster.staged.len != 0u64 || x.cluster.links.len != 0u64)) {
+    failRun(x,NOT_DRAINED)
+  }
+  x.trace.share()
+}
+
+// Eager reference host for users of the causal graph API. Fault campaigns
+// and exhaustive schedules also drive the individual transitions above.
+fun runProgram(p: &Program, owners: Buf<U64>, workers: U64, budget: U64, reverse: Bool): History {
+  var x = startProgram(p,owners,workers,budget,1u64,1u64)
+  if (x.trace.status != PASS) { return finishProgram(x) }
+  var bus = directBus()
+  for (round in 0u64 until budget + 1u64) {
+    for (id in 0u64 until workers) {
+      if (!report(x.cluster,id,round)) { return finishProgram(x) }
+    }
+    if (!grantProgram(x) || x.cluster.phase == DRAINED) { break }
+    for (i in 0u64 until workers) {
+      val id = if (reverse) { workers - i - 1u64 } else { i }
+      for (j in 0u64 until budget + 1u64) {
+        val rank = dispatchEvent(x.cluster,id,round)
+        if (rank == NO_RANK) { break }
+        if (!applyRule(p,x,id,rank)) { return finishProgram(x) }
+      }
+      if (!sealWave(x.cluster,id,round)) { return finishProgram(x) }
+    }
+    if (!stageTransfers(x.cluster,reverse,bus) || !commitProgram(x)) { break }
+  }
+  finishProgram(x)
+}

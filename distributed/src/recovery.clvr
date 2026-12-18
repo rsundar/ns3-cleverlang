@@ -1,0 +1,69 @@
+package waves
+
+// Reliable virtual transport. The route slot or completed tree node is
+// the immutable retransmission log. Only a host clock can expire an attempt.
+// A timeout never acknowledges work or changes simulation time.
+const ATTEMPT_LIMIT: U64 = 4u64
+const RETRY_DELAY: U64 = 4u64
+const RETRY_WAIT: U64 = 0u64
+const RETRANSMIT: U64 = 1u64
+const EXHAUSTED_RETRIES: U64 = 2u64
+const OBSOLETE: U64 = 3u64
+
+data Flight(val lane: U64, val packet: Envelope, val summary: Summary,
+            val sentAt: U64, val attempts: U64)
+
+fun packetFlight(s: &Cluster, lane: U64, kind: U64, now: U64): Flight {
+  val p = peekTransfer(s,lane,kind)
+  Flight(lane,p,Summary(0u64,0u64,0u64,0u64,0u64,0u64,0u64),now,
+         if (p.kind == 0u64) { 0u64 } else { 1u64 })
+}
+
+fun managerFlight(s: &Cluster, gate: U64, node: U64, now: U64): Flight {
+  val m = pendingSummary(s,gate,node)
+  Flight(0u64,noEnvelope(),m,now,if (m.node == 0u64) { 0u64 } else { 1u64 })
+}
+
+fun outstanding(s: &Cluster, f: Flight): Bool {
+  if (f.attempts == 0u64) { return false }
+  if (f.packet.kind != 0u64) {
+    return peekTransfer(s,f.lane,f.packet.kind) == f.packet
+  }
+  f.summary.node > 1u64 && pendingSummary(s,f.summary.gate,f.summary.node) == f.summary
+}
+
+fun elapsedHost(now: U64, since: U64, delay: U64): Bool =
+  now >= since && now -% since >= delay
+
+fun retryDecision(now: U64, since: U64, attempts: U64): U64 =
+  if (!elapsedHost(now,since,RETRY_DELAY)) { RETRY_WAIT }
+  else if (attempts < ATTEMPT_LIMIT) { RETRANSMIT } else { EXHAUSTED_RETRIES }
+
+fun abortRecovery(s: &mut Cluster): Bool {
+  if (s.phase == ABORTED || s.phase == DRAINED) { return false }
+  s.phase = ABORTED
+  true
+}
+
+// The supervisor can bound a silent worker, manager or coordinator even
+// when it has no outgoing packet. Ignore rejected or duplicate traffic.
+fun stalled(s: &mut Cluster, now: U64, lastUseful: U64, limit: U64): Bool =
+  elapsedHost(now,lastUseful,limit) && abortRecovery(s)
+
+// The caller dispatches the same Flight again only on RETRANSMIT.
+// A stale timer may outlive commit or a restart and must be inert.
+fun retryFlight(s: &mut Cluster, f: &mut Flight, now: U64): U64 {
+  if (!outstanding(s,f)) { return OBSOLETE }
+  val decision = retryDecision(now,f.sentAt,f.attempts)
+  if (decision == RETRANSMIT) {
+    f.sentAt = now
+    f.attempts = f.attempts + 1u64
+  } else if (decision == EXHAUSTED_RETRIES) { abortRecovery(s) }
+  decision
+}
+
+fun acceptFlight(s: &mut Cluster, f: Flight): U64 {
+  if (f.attempts == 0u64) { return REJECTED }
+  if (f.packet.kind != 0u64) { return receiveTransfer(s,f.lane,f.packet) }
+  if (deliverSummary(s,f.summary.gate,f.summary)) { ACCEPTED } else { REJECTED }
+}

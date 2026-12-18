@@ -1,0 +1,297 @@
+package faulttest
+import waves.*
+import dst.*
+import eventruntime.*
+import ns3events.*
+
+@limits(heap = 2048 MiB)
+
+data Check(val reference: Buf<Row>, val cursor: Buf<U64>, val slots: Buf<U32>, val executed: Buf<Bool>)
+
+private fun callback(s: &mut Cluster, h: &mut Host, oracle: &mut Check,
+                     log: &mut Recorder, id: U64, rank: U64): U64 {
+  if (rank >= oracle.executed.len || oracle.executed[rank]) { return CONSERVATION }
+  oracle.executed[rank] = true
+  val e = s.ledger[rank]
+  val label = e.label
+  val packetId = label / 3u32
+  val kind = label % 3u32
+  val p = packet(h.plan.profile,h.plan.seed,packetId)
+  val q = p.dest.toU64()
+  val prior = if (kind == SEND) { 0u32 } else { oracle.slots[q] }
+  var child = ABSENT
+  if (kind == SEND) { child = ns3Target(s.tick,p.flight) }
+  else if (kind == ARRIVE && prior == 0u32) {
+    oracle.slots[q] = packetId + 1u32
+    child = ns3Target(s.tick,p.service)
+  } else if (kind == DEPART) {
+    if (prior != packetId + 1u32) { return ORDERING }
+    oracle.slots[q] = 0u32
+  }
+  if (child != ABSENT && !emitChild(s,id,s.round,rank,Event(child,p.dest,label+1u32,e.payload))) {
+    return PROTOCOL
+  }
+  val after = if (kind == SEND) { 0u32 } else { oracle.slots[q] }
+  val row = Row(s.tick,label,rank.truncU32(),e.context,e.payload.truncU32(),prior,after,child)
+  log.note(h.now,s.round,s.tick,3u64,id,rank,label.toU64())
+  log.note(h.now,s.round,s.tick,4u64,prior.toU64(),after.toU64(),child)
+  // Compare only after observation. The oracle never selects the next event.
+  val ctx = e.context.toU64()
+  var i = oracle.cursor[ctx]
+  while (i < oracle.reference.len && oracle.reference[i].context != e.context)
+    decreases (oracle.reference.len - i) { i = i + 1u64 }
+  if (i >= oracle.reference.len) { return CONSERVATION }
+  val r = oracle.reference[i]
+  val expected = if (r.label % 3u32 == SEND) {
+    Row(r.tick,r.label,r.rank,r.context,r.payload,0u32,0u32,r.child)
+  } else { r }
+  if (row != expected) {
+    log.note(h.now,s.round,r.tick,40u64,ctx,r.rank.toU64(),r.label.toU64())
+    log.note(h.now,s.round,r.tick,41u64,expected.prior.toU64(),expected.after.toU64(),r.child)
+    log.note(h.now,s.round,s.tick,42u64,row.payload.toU64(),r.payload.toU64(),row.context.toU64())
+    return ORDERING
+  }
+  oracle.cursor[ctx] = i + 1u64
+  if (!finishEvent(s,id,s.round,rank)) { return PROTOCOL }
+  HEALTHY
+}
+
+private fun workers(s: &mut Cluster, h: &mut Host, oracle: &mut Check, log: &mut Recorder, salt: U64): U64 {
+  for (i in 0u64 until s.workers.len) {
+    val id = rotated(i,s.workers.len,salt)
+    if (id == 0u64 && (selected(h,DEAD_OWNER) || h.plan.mutant == 8u64 ||
+        (selected(h,PAUSE) && h.now <= 5u64))) {
+      h.observed = h.observed | PAUSE
+    } else if (s.phase == REPORTING && !published(s,HEADS,id)) {
+      if (!report(s,id,s.round)) { return PROTOCOL }
+      useful(h,id)
+      log.note(h.now,s.round,s.tick,1u64,id,peekWorker(s.workers[id].queue).tick,0u64)
+    } else if (s.phase == RUNNING && !published(s,SEALS,id)) {
+      val rank = dispatchEvent(s,id,s.round)
+      if (rank == NO_RANK) {
+        if (!sealWave(s,id,s.round)) { return PROTOCOL }
+        log.note(h.now,s.round,s.tick,5u64,id,s.workers[id].owed,0u64)
+      } else {
+        val status = callback(s,h,oracle,log,id,rank)
+        if (status != HEALTHY) { return status }
+      }
+      useful(h,id)
+    }
+  }
+  HEALTHY
+}
+
+// This observer recomputes obligations from route and queue state. No
+// agreement with the simulated coordinator's own counters is assumed.
+private fun conserved(s: &Cluster): Bool {
+  var accepted = 0u64
+  var sent = 0u64
+  var pending = 0u64
+  for (i in 0u64 until s.links.len) {
+    if (s.links[i].received > s.links[i].issued || s.links[i].issued > s.links[i].outbox.len ||
+        (s.links[i].acknowledged && (s.links[i].received != s.links[i].outbox.len || s.links[i].expected != s.links[i].received))) { return false }
+    accepted = accepted + s.links[i].received
+    sent = sent + s.links[i].outbox.len
+    for (j in 0u64 until s.links[i].received) {
+      val child = s.links[i].outbox[j]
+      var matches = 0u64
+      for (k in 0u64 until s.staged.len) {
+        if (s.staged[k] == child) { matches = matches + 1u64 }
+      }
+      if (matches != 1u64) { return false }
+    }
+  }
+  for (i in 0u64 until s.workers.len) {
+    var owed = 0u64
+    for (j in 0u64 until s.links.len) {
+      if (s.links[j].src == i && !s.links[j].acknowledged) { owed = owed + 1u64 }
+    }
+    if (owed != s.workers[i].owed) { return false }
+    pending = pending + (s.workers[i].queue.registered - s.workers[i].queue.processed)
+  }
+  accepted == s.staged.len && sent == s.emissions &&
+    pending + s.completed == s.ledger.len
+}
+
+private fun coordinate(s: &mut Cluster, h: &mut Host, log: &mut Recorder): U64 {
+  if (selected(h,DEAD_ROOT)) { return HEALTHY }
+  if (s.phase == REPORTING) {
+    val before = branchAt(s,HEADS,1u64)
+    var earliest = EMPTY
+    for (i in 0u64 until s.workers.len) {
+      val t = peekWorker(s.workers[i].queue).tick
+      if (t < earliest) { earliest = t }
+    }
+    if (h.plan.mutant == 1u64 && !readyMask(before.mask)) {
+      s.tree[1u64] = Branch(s.round,3u64,0u64)
+    }
+    if (!grantWave(s)) { return if (s.phase == ABORTED) { PROTOCOL } else { HEALTHY } }
+    if (!readyMask(before.mask) || before.minimum != earliest ||
+        (earliest != EMPTY && s.tick != earliest)) { return CAUSALITY }
+    log.note(h.now,s.round,s.tick,2u64,s.phase,before.minimum,s.completed)
+  } else if (s.phase == RUNNING) {
+    if (!beginTransfers(s)) { return HEALTHY }
+    log.note(h.now,s.round,s.tick,6u64,s.links.len,s.emissions,0u64)
+  } else if (s.phase == EXCHANGING) {
+    if (h.plan.mutant == 5u64 && s.emissions > 0u64) { s.phase = DRAINED; return HEALTHY }
+    if (!readyMask(branchAt(s,SETTLED,1u64).mask)) { return HEALTHY }
+    // The external checker observes completion. It never supplies the
+    // decision to the production coordinator.
+    var receipts = true
+    for (i in 0u64 until s.links.len) { if (!s.links[i].acknowledged) { receipts = false } }
+    if (h.plan.mutant == 2u64 && s.staged.len > 1u64) {
+      val first = s.staged[0u64]
+      s.staged[0u64] = s.staged[1u64]
+      s.staged[1u64] = first
+    }
+    if (!commitWave(s)) { return PROTOCOL }
+    if (!receipts) { return CAUSALITY }
+    log.note(h.now,s.round,s.tick,7u64,s.ledger.len,s.completed,0u64)
+    if (h.old.attempts > 0u64) {
+      val before = s.staged.len
+      if (h.plan.mutant == 4u64) { s.staged.push(h.old.packet.child) }
+      if (acceptFlight(s,h.old) != REJECTED || s.staged.len != before ||
+          retryFlight(s,h.old,h.now) != OBSOLETE) { return ISOLATION }
+    }
+  } else { return PROTOCOL }
+  useful(h,NO_RANK)
+  HEALTHY
+}
+
+// A quiet interval alone cannot prove deadlock. Every unsettled lane
+// must have a blocked slot, no enabled control transition, no retry timer
+// and no scheduled recovery. Future service remains possible otherwise.
+private fun blockedExchange(s: &Cluster, h: &Host): Bool {
+  if (s.phase != EXCHANGING || h.now < h.healAt || readyMask(branchAt(s,SETTLED,1u64).mask)) { return false }
+  for (i in 0u64 until h.pending.len) {
+    if (h.pending[i].flight.attempts != 0u64) { return false }
+  }
+  for (node in 2u64 until 2u64*s.workers.len) {
+    if (pendingSummary(s,SETTLED,node).node != 0u64) { return false }
+  }
+  val capacity = if (selected(h,PRESSURE)) { 1u64 + h.plan.transport.toU64() % 3u64 } else { s.links.len }
+  var used = 0u64
+  for (i in 0u64 until s.links.len) {
+    if (s.links[i].dataSlot.kind != 0u64) { used = used + 1u64 }
+  }
+  var waiting = false
+  for (i in 0u64 until s.links.len) {
+    if (!s.links[i].acknowledged) {
+      waiting = true
+      if (readyToSend(s.links[i],RECEIPT) || readyToSend(s.links[i],MANIFEST) ||
+          (readyToSend(s.links[i],RECORD) && used < capacity)) { return false }
+    }
+  }
+  waiting
+}
+
+private fun sweep(s: &mut Cluster, h: &mut Host, oracle: &mut Check, log: &mut Recorder): U64 {
+  val salt = mix(h.plan.schedule ^ h.now.truncU32()).toU64()
+  h.noise = mix(h.plan.transport +% h.now.truncU32()).toU64()
+  log.note(h.now,s.round,s.tick,0u64,s.phase,salt,h.noise)
+  if (s.phase != EXCHANGING) {
+    val status = workers(s,h,oracle,log,salt)
+    if (status != HEALTHY) { return status }
+  } else {
+    val status = routes(s,h,log,salt)
+    if (status != HEALTHY) { return status }
+  }
+  val transit = summaries(s,h,log,salt)
+  if (transit != HEALTHY) { return transit }
+  if (!conserved(s)) { return CONSERVATION }
+  val decision = coordinate(s,h,log)
+  if (decision != HEALTHY) { return decision }
+  if (s.phase == DRAINED) {
+    if (s.completed != oracle.reference.len || s.ledger.len != s.completed || s.links.len != 0u64 ||
+        s.staged.len != 0u64 || !conserved(s)) { return TERMINATION }
+    for (rank in 0u64 until s.ledger.len) {
+      if (!oracle.executed[rank]) { return CONSERVATION }
+    }
+    for (i in 0u64 until h.pending.len) {
+      if (h.pending[i].flight.attempts != 0u64) { return TERMINATION }
+    }
+    return HEALTHY
+  }
+  if (elapsedHost(h.now,h.last,SILENCE)) {
+    if (h.lastBusy == h.now) { return LIVELOCK }
+    if (blockedExchange(s,h)) { return DEADLOCK }
+    if (s.phase == REPORTING && !selected(h,DEAD_OWNER)) {
+      for (i in 0u64 until s.workers.len) {
+        if (!published(s,HEADS,i) && elapsedHost(h.now,h.progress[i],SILENCE)) { return STARVED }
+      }
+    }
+    return TIMEOUT
+  }
+  HEALTHY
+}
+
+private fun diagnose(s: &Cluster, h: &Host, log: &mut Recorder) {
+  for (i in 0u64 until s.workers.len) {
+    log.note(h.now,s.round,s.tick,30u64,i,h.progress[i],peekWorker(s.workers[i].queue).tick)
+  }
+  val gate = if (s.phase == REPORTING) { HEADS } else if (s.phase == RUNNING) { SEALS } else { SETTLED }
+  if (s.phase != DRAINED) {
+    for (node in 1u64 until s.workers.len) {
+      val mask = branchAt(s,gate,node).mask
+      for (side in 0u64 until 2u64) {
+        if ((mask & (side+1u64)) == 0u64) {
+          log.note(h.now,s.round,s.tick,31u64,gate,node,node*2u64+side)
+        }
+      }
+    }
+  }
+  for (i in 0u64 until s.links.len) {
+    if (!s.links[i].acknowledged) {
+      log.note(h.now,s.round,s.tick,32u64,i,s.links[i].src,s.links[i].dst)
+      log.note(h.now,s.round,s.tick,33u64,i,s.links[i].received,s.links[i].outbox.len)
+      log.note(h.now,s.round,s.tick,34u64,i,s.links[i].dataSlot.kind,s.links[i].control.kind)
+    }
+  }
+}
+
+export fun runFault(log: &mut Recorder, profile: U32, seed: U32, count: U64, placement: U32,
+                    schedule: U32, transport: U32, flags: U64, mutant: U64, budget: U64): U64 {
+  val plan = Plan(profile,seed,count,placement,schedule,transport,flags,mutant,budget)
+  val n = dstCount(profile,seed).toU64()
+  if (n == 0u64 || count == 0u64 || count > MAX_WORKERS || budget > 65536u64) { return PROTOCOL }
+  val reference = serial(profile,seed)
+  if (validate(profile,seed,reference).reason != OK) { return PROTOCOL }
+  var ids = Buf<U64>()
+  var cursors = Buf<U64>()
+  var slots = Buf<U32>()
+  for (i in 0u64 until n + 3u64) {
+    ids.push((i + placement.toU64()) % count)
+    cursors.push(0u64)
+    if (i < 3u64) { slots.push(0u32) }
+  }
+  var executed = Buf<Bool>()
+  for (i in 0u64 until n * 3u64) { executed.push(false) }
+  var oracle = Check(reference,cursors,slots,executed)
+  var s = clusterSession(ids,count,n*3u64,seed.toU64()+1u64,1u64)
+  s.deferred = true
+  for (i in 0u64 until n) {
+    val p = packet(profile,seed,i.truncU32())
+    if (!rootEvent(s,Event(p.start,i.truncU32()+3u32,identity(i.truncU32(),SEND),p.payload.toU64()))) {
+      return PROTOCOL
+    }
+  }
+  if (!closeRoots(s)) { return PROTOCOL }
+  var h = hostFor(s,plan)
+  for (i in 0u64 until budget) {
+    h.now = i + 1u64
+    val status = sweep(s,h,oracle,log)
+    h.outcome = status
+    if (status != HEALTHY || s.phase == DRAINED) { break }
+  }
+  if (h.outcome == HEALTHY && s.phase != DRAINED) { h.outcome = CUTOFF }
+  if (h.outcome != HEALTHY) {
+    diagnose(s,h,log)
+    if (h.outcome == TIMEOUT) { stalled(s,h.now,h.last,SILENCE) }
+    else { abortRecovery(s) }
+  }
+  log.note(h.now,s.round,s.tick,50u64,h.observed,h.retries,h.copies)
+  log.note(h.now,s.round,s.tick,51u64,h.blocked,s.completed,s.phase)
+  h.outcome
+}
+
+export fun recoveryReplay(): U64 = exploreRecovery()

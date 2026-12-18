@@ -1,0 +1,156 @@
+package causaltest
+import causal.*
+import causalmodel.*
+import waves.*
+import ns3events.*
+import eventruntime.*
+
+fun placement(n: U64, width: U64, code: U64): Buf<U64> {
+  var ids = Buf<U64>()
+  var value = code
+  for (i in 0u64 until n) {
+    ids.push(value % width)
+    value = value / width
+  }
+  ids
+}
+
+// An ordered four-label DAG with roots 0 and 1 has at most 8 + 4
+// occurrences. At each callback boundary branch only when both owners
+// have an eligible head. Consuming the high bit first lets us skip exactly
+// the unused suffix of the decision word. No sampling or hash merging.
+const WORDS: U64 = 4096u64
+fun onePath(p: &Program, oracle: &History, mapping: U64, bits: U64,
+            reverse: Bool, shift: U64): U64 {
+  var x = startProgram(p,placement(p.initial.len,2u64,mapping),2u64,12u64,1u64,1u64)
+  var stride = WORDS
+  var bus = directBus()
+  for (round in 0u64 until 13u64) {
+    if (!report(x.cluster,0u64,round) || !report(x.cluster,1u64,round) || !grantProgram(x)) { return 0u64 }
+    if (x.cluster.phase == DRAINED) {
+      val actual = finishProgram(x)
+      return if (sameHistory(oracle,actual,shift)) { stride } else { 0u64 }
+    }
+    for (j in 0u64 until 13u64) {
+      val a = peekWorker(x.cluster.workers[0u64].queue).tick == x.cluster.tick
+      val b = peekWorker(x.cluster.workers[1u64].queue).tick == x.cluster.tick
+      if (!a && !b) { break }
+      var id = if (a) { 0u64 } else { 1u64 }
+      if (a && b) {
+        if (stride <= 1u64) { return 0u64 }
+        stride = stride / 2u64
+        id = (bits / stride) % 2u64
+      }
+      val rank = dispatchEvent(x.cluster,id,round)
+      if (rank == NO_RANK || !applyRule(p,x,id,rank)) { return 0u64 }
+    }
+    if (!sealWave(x.cluster,0u64,round) || !sealWave(x.cluster,1u64,round) ||
+        !stageTransfers(x.cluster,reverse,bus) || !commitProgram(x)) { return 0u64 }
+  }
+  0u64
+}
+
+export fun exhaustiveDags(dynamic: Bool): U64 {
+  var paths = 0u64
+  for (code in 0u64 until 729u64) {
+    for (alias in 0u64 until 17u64) {
+      val base = dag(code,alias,dynamic,0u64)
+      val reference = referenceRun(base,12u64)
+      if (reference.status != PASS) { return 0u64 }
+      val shift = MAX_TICK - 3u64
+      val translated = dag(code,alias,dynamic,shift)
+      val maps = if (alias == 16u64) { 16u64 } else { 4u64 }
+      for (map in 0u64 until maps) {
+        var bits = 0u64
+        while (bits < WORDS) decreases (WORDS - bits) {
+          val stride = onePath(base,reference,map,bits,false,0u64)
+          if (stride == 0u64 || bits % stride != 0u64 ||
+              onePath(translated,reference,map,bits,true,shift) != stride) {
+            return 1000000000000u64 + code*10000000u64 + alias*100000u64 + map*4096u64 + bits
+          }
+          paths = paths + 1u64
+          bits = bits + stride
+        }
+        if (bits != WORDS) { return 0u64 }
+      }
+    }
+  }
+  paths
+}
+
+fun feedbackCorrect(h: &History): Bool =
+  h.status == PASS && h.rows.len == 8u64 && h.cells[0u64].value == 35u64 &&
+  h.cells[1u64].value == 23u64 && h.cells[2u64].value == 34u64
+
+export fun cyclesAndJoins(): U64 {
+  var runs = 0u64
+  for (d in 0u64 until 3u64) {
+    val delay = if (d == 2u64) { 7u64 } else { d }
+    val reference = referenceRun(feedback(0u64,delay,2u64),8u64)
+    if (!feedbackCorrect(reference)) { return 0u64 }
+    for (i in 0u64 until 4u64) {
+      val shift = if (i == 0u64) { 0u64 } else if (i == 1u64) { 5u64 }
+        else if (i == 2u64) { 100u64 } else { MAX_TICK - delay * 2u64 }
+      val p = feedback(shift,delay,2u64)
+      for (layout in 0u64 until 27u64) {
+        for (dir in 0u64 until 2u64) {
+          val h = runProgram(p,placement(3u64,3u64,layout),3u64,8u64,dir == 1u64)
+          if (!feedbackCorrect(h) || !sameHistory(reference,h,shift)) { return 0u64 }
+          runs = runs+1u64
+        }
+      }
+    }
+  }
+  for (code in 0u64 until 9u64) {
+    val p = diamond(code%3u64,code/3u64)
+    val reference = referenceRun(p,6u64)
+    if (reference.status != PASS || reference.rows.len != 6u64 ||
+        reference.cells[3u64].visits != 2u64 || reference.cells[4u64].value != 8u64) { return 0u64 }
+    for (layout in 0u64 until 243u64) {
+      for (dir in 0u64 until 2u64) {
+        val h = runProgram(p,placement(5u64,3u64,layout),3u64,6u64,dir == 1u64)
+        if (!sameHistory(reference,h,0u64)) { return 0u64 }
+        runs = runs + 1u64
+      }
+    }
+  }
+  runs
+}
+
+export fun longChains(): U64 {
+  var count = 0u64
+  for (delay in 0u64 until 2u64) {
+    val p = chain(MAX_REGISTRATIONS,0u64,delay)
+    val expected = referenceRun(p,MAX_REGISTRATIONS)
+    val h = runProgram(p,placement(1u64,1u64,0u64),1u64,MAX_REGISTRATIONS,false)
+    if (!sameHistory(expected,h,0u64) || h.rows.len != MAX_REGISTRATIONS ||
+        h.cells[0u64].value != MAX_REGISTRATIONS) { return 0u64 }
+    count = count + h.rows.len
+  }
+  val loop = feedback(0u64,1u64,21844u64)
+  val serial = referenceRun(loop,MAX_REGISTRATIONS)
+  val actual = runProgram(loop,placement(3u64,3u64,21u64),3u64,MAX_REGISTRATIONS,true)
+  if (!sameHistory(serial,actual,0u64) || actual.rows.len != 65534u64) { return 0u64 }
+  count + actual.rows.len
+}
+
+export fun allShortChains(): U64 {
+  var total = 0u64
+  var gaps = 1u64
+  for (length in 1u64 until 7u64) {
+    for (ctx in 0u64 until (1u64 << length)) {
+      for (delays in 0u64 until gaps) {
+        val p = pathProgram(length,ctx,delays,0u64)
+        val expected = referenceRun(p,length)
+        if (expected.status != PASS || expected.rows.len != length) { return 0u64 }
+        for (map in 0u64 until 4u64) {
+          val h = runProgram(p,placement(2u64,2u64,map),2u64,length,map % 2u64 == 0u64)
+          if (!sameHistory(expected,h,0u64)) { return 0u64 }
+          total = total + 1u64
+        }
+      }
+    }
+    gaps = gaps*3u64
+  }
+  total
+}

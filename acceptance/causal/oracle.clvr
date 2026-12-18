@@ -1,0 +1,150 @@
+package causalmodel
+import causal.*
+import waves.*
+import ns3events.*
+
+// Serial priority queue by full scan of pending ranks. Children are
+// registered immediately. No workers, wave boundaries or transfer order.
+fun referenceRun(p: &Program, budget: U64): History {
+  var h = history(p)
+  if (!validProgram(p) || budget == 0u64 || budget > MAX_REGISTRATIONS) {
+    h.status = MALFORMED
+    return h
+  }
+  val loops = mandatoryLoop(p)
+  var pending = Buf<U64>()
+  for (i in 0u64 until p.roots.len) {
+    if (i >= budget) { h.status = REGISTRATION_LIMIT; return h }
+    val r = p.roots[i]
+    pending.push(i)
+    rememberBirth(h,Child(NO_RANK,i,Event(r.tick,p.rules[r.label.toU64()].ctx,r.label,r.payload)))
+  }
+  for (turn in 0u64 until budget) {
+    if (pending.len == 0u64) { break }
+    var best = 0u64
+    for (i in 1u64 until pending.len) {
+      val a = h.births[pending[i]].event.tick
+      val b = h.births[pending[best]].event.tick
+      if (a < b || (a == b && pending[i] < pending[best])) { best = i }
+    }
+    val rank = pending[best]
+    val last = pending.len - 1u64
+    pending[best] = pending[last]
+    pending.truncate(last)
+    val birth = h.births[rank]
+    val e = birth.event
+    if (loops[e.label.toU64()]) { h.status = UNBOUNDED_ZERO; return h }
+    val index = e.context.toU64()
+    val cell = h.cells[index]
+    val op = p.rules[e.label.toU64()]
+    val value = e.payload +% op.bias +% cell.value *% op.scale
+    val visit = cell.visits + 1u64
+    val depth = if (birth.parent != NO_RANK && h.births[birth.parent].event.tick == e.tick) {
+      h.rows[birth.parent].depth + 1u64
+    } else { 0u64 }
+    val base = h.births.len
+    for (j in 0u64 until p.edges.len) {
+      val edge = p.edges[j]
+      if (edge.src == e.label) {
+        val take = if (edge.guard == ON_VISIT) { visit == edge.arg }
+          else if (edge.guard == BEFORE_VISIT) { edge.arg > visit }
+          else if (edge.guard == IF_VALUE) { edge.arg == value }
+          else if (edge.guard == IF_ODD) { (value & 1u64) != 0u64 }
+          else if (edge.guard == IF_EVEN) { (value & 1u64) == 0u64 }
+          else { true }
+        if (take) {
+          if (edge.delay > MAX_TICK-e.tick) { h.status = TIME_RANGE; return h }
+          if (h.births.len >= budget) { h.status = REGISTRATION_LIMIT; return h }
+          val target = p.rules[edge.dst.toU64()].ctx
+          val next = Event(e.tick + edge.delay,target,edge.dst,value +% edge.offset)
+          val n = h.births.len
+          pending.push(n)
+          rememberBirth(h,Child(rank,n-base,next))
+        }
+      }
+    }
+    h.rows[rank] = Observation(cell.value,value,cell.previous,visit,h.births.len-base,depth)
+    h.cells[index] = Cell(value,visit,rank)
+  }
+  if (pending.len != 0u64) { h.status = NOT_DRAINED }
+  h
+}
+
+// Registration rank is a shared logical ID. A linked predecessor on
+// each observation prevents a permutation of conflicting callbacks from
+// passing even when their values coincide.
+fun sameHistory(a: &History, b: &History, shift: U64): Bool {
+  if (!causalInvariants(a) || !causalInvariants(b) || a.rows.len != b.rows.len ||
+      a.cells.len != b.cells.len || a.births.len != a.rows.len || b.births.len != b.rows.len) { return false }
+  for (i in 0u64 until a.rows.len) {
+    val x = a.births[i]
+    val y = b.births[i]
+    if (a.rows[i].visit == 0u64 || a.rows[i] != b.rows[i] ||
+        x.parent != y.parent || x.ordinal != y.ordinal ||
+        shift > MAX_TICK-x.event.tick || x.event.tick + shift != y.event.tick ||
+        x.event.context != y.event.context || x.event.label != y.event.label ||
+        x.event.payload != y.event.payload) { return false }
+  }
+  for (i in 0u64 until a.cells.len) { if (a.cells[i] != b.cells[i]) { return false } }
+  true
+}
+
+// Check the realized graph independently of the rule evaluator and the
+// serial oracle. Both dependency relations strictly increase (tick,rank).
+fun causalInvariants(h: &History): Bool {
+  val n = h.rows.len
+  if (h.status != PASS || n != h.births.len || n > MAX_REGISTRATIONS) { return false }
+  var emitted = Buf<U64>()
+  var next = Buf<Bool>()
+  var counts = Buf<U64>()
+  for (i in 0u64 until n) { emitted.push(0u64); next.push(false) }
+  for (i in 0u64 until h.cells.len) { counts.push(0u64) }
+  var last = NO_RANK
+  for (i in 0u64 until n) {
+    val b = h.births[i]
+    val r = h.rows[i]
+    val t = b.event.tick
+    val c = b.event.context.toU64()
+    if (c >= h.cells.len || t > MAX_TICK || r.visit == 0u64 || r.visit > n) { return false }
+    counts[c] = counts[c] + 1u64
+    if (b.parent == NO_RANK) {
+      if (last != NO_RANK || b.ordinal != i || r.depth != 0u64) { return false }
+    } else {
+      if (b.parent >= i || emitted[b.parent] != b.ordinal) { return false }
+      val pt = h.births[b.parent].event.tick
+      if (pt > t || (pt == t && r.depth != h.rows[b.parent].depth +% 1u64) ||
+          (pt < t && r.depth != 0u64)) { return false }
+      if (last != NO_RANK) {
+        val lt = h.births[last].event.tick
+        if (lt > pt || (lt == pt && last > b.parent)) { return false }
+      }
+      last = b.parent
+      emitted[b.parent] = emitted[b.parent] + 1u64
+    }
+    if (r.previous == NO_RANK) {
+      if (r.visit != 1u64) { return false }
+    } else {
+      val j = r.previous
+      if (j >= n || next[j]) { return false }
+      val prev = h.births[j].event
+      if (prev.context != b.event.context || prev.tick > t || (prev.tick == t && j >= i) ||
+          h.rows[j].visit != r.visit-1u64 || h.rows[j].value != r.prior) { return false }
+      next[j] = true
+    }
+  }
+  for (i in 0u64 until n) {
+    if (emitted[i] != h.rows[i].children) { return false }
+  }
+  // A chain ending at the recorded last callback has exactly visits
+  // distinct predecessors including itself, so no detached chain remains.
+  for (i in 0u64 until h.cells.len) {
+    val c = h.cells[i]
+    val j = c.previous
+    if (c.visits != counts[i]) { return false }
+    if (counts[i] == 0u64) {
+      if (j != NO_RANK) { return false }
+    } else if (j >= n || next[j] || h.births[j].event.context.toU64() != i ||
+               h.rows[j].value != c.value || h.rows[j].visit != c.visits) { return false }
+  }
+  true
+}
