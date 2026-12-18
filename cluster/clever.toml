@@ -1,0 +1,9 @@
+[package]
+name = "processwaves"
+
+[deps]
+waves = { path = "../distributed" }
+causal = { path = "../causal" }
+actors = { path = "../actors" }
+eventruntime = { path = "../runtime" }
+ns3events = { path = ".." }

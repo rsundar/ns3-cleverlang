@@ -1,0 +1,132 @@
+package processwaves
+import waves.*
+import actors.readWord
+import actors.pushWord
+
+// Coordinator control frames share the 112-byte boundary with v1 event
+// envelopes. Their magic is distinct. The stream state selects the decoder.
+const CONTROL_VERSION: U64 = 0x4e53335000000001u64
+const HELLO: U64 = 10u64
+const HEAD: U64 = 11u64
+const GRANTED: U64 = 12u64
+const OBSERVED: U64 = 13u64
+const SEALED: U64 = 14u64
+const COMMITTED: U64 = 15u64
+const ASSIGNED: U64 = 16u64
+const STOP: U64 = 17u64
+const STOPPED: U64 = 18u64
+
+data Channel(val socket: U64, val owner: U64, val run: U64, val epoch: U64,
+             val chunk: U64, val timeout: U64, val trace: Bool,
+             val sent: U64, val received: U64, val blocked: U64)
+data Options(val run: U64, val epoch: U64, val chunk: U64, val timeout: U64, val trace: Bool)
+
+fun channel(c: U64, id: U64, opt: Options): Channel =
+  Channel(c,id,opt.run,opt.epoch,opt.chunk,opt.timeout,opt.trace,0u64,0u64,0u64)
+
+fun validOptions(o: Options): Bool =
+  o.run != 0u64 && o.epoch != 0u64 && o.chunk > 0u64 && o.chunk <= WAVE_BYTES &&
+  o.timeout > 0u64 && o.timeout <= 60000u64
+
+fun header(ch: &Channel, kind: U64, round: U64): Bytes {
+  var b = Bytes()
+  pushWord(b,CONTROL_VERSION)
+  pushWord(b,kind)
+  pushWord(b,ch.run)
+  pushWord(b,ch.epoch)
+  pushWord(b,round)
+  pushWord(b,ch.owner)
+  b
+}
+
+fun control(ch: &Channel, kind: U64, round: U64, a: U64, b: U64, d: U64): Bytes {
+  var msg = header(ch,kind,round)
+  pushWord(msg,a)
+  pushWord(msg,b)
+  pushWord(msg,d)
+  for (i in 0u64 until 5u64) { pushWord(msg,0u64) }
+  msg
+}
+
+fun identified(b: &Bytes, ch: &Channel, kind: U64, round: U64): Bool =
+  b.len == WAVE_BYTES && readWord(b,0u64) == CONTROL_VERSION && readWord(b,8u64) == kind &&
+  readWord(b,16u64) == ch.run && readWord(b,24u64) == ch.epoch &&
+  readWord(b,32u64) == round && readWord(b,40u64) == ch.owner
+
+fun fields(b: &Bytes, i: U64): U64 = readWord(b,48u64 + i*8u64)
+
+fun canonical(b: &Bytes, ch: &Channel, kind: U64, round: U64): Bool {
+  if (!identified(b,ch,kind,round)) { return false }
+  for (i in 3u64 until 8u64) { if (fields(b,i) != 0u64) { return false } }
+  true
+}
+
+// Poll only when a nonblocking operation cannot advance. A peer cannot
+// extend the deadline for a frame by supplying one byte at a time.
+fun waitSocket(net: &mut Net, c: U64, interest: U64, ms: U64): Bool {
+  val poll = net.poller()
+  if (poll == 0u64) { return false }
+  var events = Bytes.zeros(16u64)
+  val good = net.watch(poll,c,interest) != fsFail && net.wait(poll,events,ms) == 1u64 &&
+    readWord(events,0u64) == c && (readWord(events,8u64) & interest) != 0u64
+  net.close(poll)
+  good
+}
+
+private fun remaining(clock: &mut Clock, start: U64, timeout: U64): U64 {
+  val now = clock.now()
+  if (now < start) { return 0u64 }
+  val used = (now-start)/1000000u64
+  if (used >= timeout) { 0u64 } else { timeout-used }
+}
+
+fun progressSize(chunk: U64, pos: U64): U64 =
+  if (pos >= WAVE_BYTES) { 0u64 } else if (chunk < WAVE_BYTES-pos) { chunk } else { WAVE_BYTES-pos }
+
+fun transmit(net: &mut Net, clock: &mut Clock, out: &mut Out, ch: &mut Channel, b: &Bytes): Bool {
+  if (b.len != WAVE_BYTES) { return false }
+  val start = clock.now()
+  var pos = 0u64
+  for (step in 0u64 until WAVE_BYTES*2u64) {
+    val ms = remaining(clock,start,ch.timeout)
+    if (ms == 0u64) { return false }
+    val n = progressSize(ch.chunk,pos)
+    val wrote = net.send(ch.socket,b.sub(pos,n))
+    if (wrote == netAgain) {
+      ch.blocked = ch.blocked+1u64
+      if (!waitSocket(net,ch.socket,2u64,ms)) { return false }
+    } else {
+      if (wrote == 0u64 || wrote > n) { return false }
+      pos = pos+wrote
+      ch.sent = ch.sent+wrote
+      if (pos == WAVE_BYTES) {
+        if (ch.trace) {
+          var stamp = Bytes()
+          pushWord(stamp,clock.now())
+          pushWord(stamp,ch.owner)
+          out.write(stamp)
+          out.write(b)
+        }
+        return true
+      }
+    }
+  }
+  false
+}
+
+fun receive(net: &mut Net, clock: &mut Clock, ch: &mut Channel): Bytes {
+  val start = clock.now()
+  var b = Bytes.zeros(WAVE_BYTES)
+  var pos = 0u64
+  for (step in 0u64 until WAVE_BYTES) {
+    val ms = remaining(clock,start,ch.timeout)
+    if (ms == 0u64) { return Bytes() }
+    val n = progressSize(ch.chunk,pos)
+    val got = net.recvTimeout(ch.socket,b.sub(pos,n),ms)
+    if (got == 0u64 || got > n) { return Bytes() }
+    pos = pos+got
+    ch.received = ch.received+got
+    if (pos == WAVE_BYTES) { return b }
+  }
+  Bytes()
+}

@@ -1,6 +1,6 @@
 # Distributed event implementation checklist
 
-Four of the five [planned stages](../docs/deterministic-simulation-testing.md#delivery-order-and-exit-criteria) are complete. Phase 3 runs a closed simulation across virtual workers in one process. Phase 4 adds bounded virtual fault recovery. Phase 5 moves the protocol to separate processes and hosts.
+Four of the five [planned stages](../docs/deterministic-simulation-testing.md#delivery-order-and-exit-criteria) are complete. Phase 3 runs a closed simulation across virtual workers in one process. Phase 4 adds bounded virtual fault recovery. Phase 5 now runs separate processes over loopback. Cross-machine verification is pending.
 
 ## Completed foundations
 
@@ -32,9 +32,12 @@ Four of the five [planned stages](../docs/deterministic-simulation-testing.md#de
 - [x] [Execute causal event graphs](causality.md) with state-dependent fan-out, joins, repeated contexts and feedback. Compare full histories against the serial oracle.
 - [x] Prove abstract finite-run equivalence and progress, exhaust bounded worker schedules and replay fault campaigns. Run `python3 -B tests/dst/verify.py --causal` with Lean 4.34.0.
 
-## Remaining stage
+## Phase 5 processes and scaling
 
-- [ ] **Phase 5.** Run the same simulation protocol in separate processes over loopback, then across hosts. Verify shutdown, disconnects and process loss. Measure throughput, memory, traffic and scaling against the single-worker baseline.
+- [x] [Run the causal engine on separate CleverLang processes](../cluster/README.md) with worker-owned event queues, global grants, staged transfers, destination receipts and acknowledged shutdown.
+- [x] Check every width from one to eight. Exercise process loss, disconnects, partial frames, stalled writes and invalid receipts. Record and compare frame traces with `--processes --record DIR` and `--process-replay DIR`.
+- [x] [Measure loopback throughput, traffic and memory](../cluster/README.md#loopback-measurements) with `--process-bench`.
+- [ ] Run across separate hosts and repeat the placement, failure and scaling campaigns.
 
 Cross-owner event cancellation, worker migration, arbitrary native handlers, positive lookahead and checkpoint recovery are outside the initial closed-workload contract. Cancelling a producer does not cancel a scheduled simulation event.
 

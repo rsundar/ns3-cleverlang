@@ -1,0 +1,39 @@
+package processtest
+import processwaves.*
+import waves.*
+import actors.pushWord
+
+law no_frame_overrun(chunk: U64, pos: U64):
+  pos >= WAVE_BYTES || (progressSize(chunk,pos) <= chunk &&
+    pos +% progressSize(chunk,pos) <= WAVE_BYTES && pos +% progressSize(chunk,pos) >= pos)
+  proof by bv
+
+law frame_progress(chunk: U64, pos: U64):
+  chunk == 0u64 || pos >= WAVE_BYTES || pos +% progressSize(chunk,pos) > pos
+  proof by bv
+
+law grant_cannot_skip(old: U64, head: U64, tick: U64):
+  !acceptsGrant(old,head,tick) || (old <= tick && tick <= head && tick != NO_RANK)
+  proof by bv
+
+law rank_progress(first: U64, rank: U64, total: U64):
+  !acceptsRank(first,rank,total) || (rank +% 1u64 > first && rank +% 1u64 <= total)
+  proof by bv
+
+law rank_no_replay(first: U64, rank: U64, total: U64):
+  !acceptsRank(first,rank,total) || !acceptsRank(rank +% 1u64,rank,total)
+  proof by bv
+
+test "control frames bind session, owner, round and operation and reject nonzero padding" {
+  val a = channel(3u64,0u64,Options(4u64,5u64,11u64,800u64,true))
+  val b = channel(4u64,1u64,Options(4u64,5u64,11u64,800u64,true))
+  val c = channel(3u64,0u64,Options(4u64,6u64,11u64,800u64,true))
+  var grant = control(a,GRANTED,7u64,8u64,9u64,0u64)
+  check(canonical(grant,a,GRANTED,7u64) && fields(grant,1u64) == 9u64)
+  check(!canonical(grant,b,GRANTED,7u64) && !canonical(grant,c,GRANTED,7u64))
+  check(!canonical(grant,a,GRANTED,8u64) && !canonical(grant,a,HEAD,7u64))
+  grant[111u64] = 1u8
+  check(!canonical(grant,a,GRANTED,7u64))
+  grant.truncate(111u64)
+  check(!identified(grant,a,GRANTED,7u64))
+}

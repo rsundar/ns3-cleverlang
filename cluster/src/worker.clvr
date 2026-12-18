@@ -1,0 +1,168 @@
+package processwaves
+import waves.*
+import causal.*
+import eventruntime.*
+import actors.pushWord
+import ns3events.MAX_TICK
+
+fun acceptsGrant(prior: U64, head: U64, tick: U64): Bool =
+  prior <= tick && tick <= head && tick <= MAX_TICK
+
+fun acceptsRank(first: U64, rank: U64, total: U64): Bool =
+  first <= rank && rank < total && total <= MAX_REGISTRATIONS
+
+// A remote worker runs the production queue and callback interpreter.
+// Global ranks index sparse local history. Foreign entries never dispatch.
+private fun observe(net: &mut Net, clock: &mut Clock, out: &mut Out,
+                    ch: &mut Channel, x: &mut Execution, rank: U64): Bool {
+  val r = x.trace.rows[rank]
+  var b = header(ch,OBSERVED,x.cluster.round)
+  pushWord(b,rank)
+  pushWord(b,r.prior)
+  pushWord(b,r.value)
+  pushWord(b,r.previous)
+  pushWord(b,r.visit)
+  pushWord(b,r.children)
+  pushWord(b,r.depth)
+  pushWord(b,x.cluster.tick)
+  if (!transmit(net,clock,out,ch,b)) { return false }
+  // Each destination has a FIFO outbox. Merge just this parent's
+  // emissions into their original ordinal order for the coordinator.
+  for (j in 0u64 until r.children) {
+    var found = false
+    for (i in 0u64 until x.cluster.links.len) {
+      val seq = x.cluster.links[i].issued
+      if (seq < x.cluster.links[i].outbox.len) {
+        val child = x.cluster.links[i].outbox[seq]
+        if (child.parent == rank && child.ordinal == j) {
+          val m = Envelope(RECORD,ch.run,ch.epoch,x.cluster.round,ch.owner,
+                           x.cluster.links[i].dst,seq+1u64,child)
+          if (!transmit(net,clock,out,ch,encodeEnvelope(m))) { return false }
+          x.cluster.links[i].issued = seq+1u64
+          found = true
+          break
+        }
+      }
+    }
+    if (!found) { return false }
+  }
+  true
+}
+
+private fun batch(net: &mut Net, clock: &mut Clock, out: &mut Out, ch: &mut Channel,
+                  p: &Program, x: &mut Execution, m: Envelope): Bool {
+  if (m.kind != MANIFEST || m.dst != ch.owner || m.src >= x.cluster.workers.len ||
+      !sameSession(ch.run,ch.epoch,x.cluster.round,m.runId,m.epoch,m.round) ||
+      m.sequence == 0u64 || m.sequence > x.cluster.budget-x.cluster.ledger.len-x.cluster.staged.len) {
+    return false
+  }
+  for (i in 0u64 until m.sequence) {
+    val r = decodeEnvelope(receive(net,clock,ch))
+    val e = r.child.event
+    val c = e.context.toU64()
+    if (r.kind != RECORD || !sameSession(ch.run,ch.epoch,m.round,r.runId,r.epoch,r.round) ||
+        r.dst != ch.owner || r.src != m.src || r.sequence != i+1u64 ||
+        r.child.parent >= x.cluster.ledger.len || e.tick < x.cluster.tick || e.tick > MAX_TICK ||
+        c >= x.cluster.placement.len || x.cluster.placement[c] != ch.owner ||
+        e.label.toU64() >= p.rules.len || p.rules[e.label.toU64()].ctx != e.context) { return false }
+    stageChild(x.cluster,r.child)
+  }
+  val ack = Envelope(RECEIPT,ch.run,ch.epoch,m.round,ch.owner,m.src,m.sequence,noChild())
+  transmit(net,clock,out,ch,encodeEnvelope(ack))
+}
+
+private fun install(net: &mut Net, clock: &mut Clock, ch: &mut Channel,
+                    x: &mut Execution, b: &Bytes): Bool {
+  val n = fields(b,0u64)
+  val base = x.cluster.ledger.len
+  if (n < base || n > x.cluster.budget || fields(b,1u64) != x.cluster.staged.len ||
+      fields(b,2u64) != x.cluster.tick) { return false }
+  var next = base
+  for (i in 0u64 until x.cluster.staged.len) {
+    val a = receive(net,clock,ch)
+    if (!canonical(a,ch,ASSIGNED,x.cluster.round)) { return false }
+    val rank = fields(a,0u64)
+    val child = x.cluster.staged[i]
+    if (!acceptsRank(next,rank,n) || fields(a,1u64) != child.parent ||
+        fields(a,2u64) != child.ordinal) { return false }
+    for (j in next until rank) {
+      x.cluster.ledger.push(noChild().event)
+      rememberBirth(x.trace,noChild())
+    }
+    val g = Grant(TAKE,child.event.tick,rank.truncU32())
+    if (workerStep(x.cluster.workers[ch.owner].queue,g,false,0u64) != TAKE) { return false }
+    x.cluster.ledger.push(child.event)
+    rememberBirth(x.trace,child)
+    next = rank+1u64
+  }
+  for (j in next until n) {
+    x.cluster.ledger.push(noChild().event)
+    rememberBirth(x.trace,noChild())
+  }
+  x.cluster.links.truncate(0u64)
+  x.cluster.workers[ch.owner].owed = 0u64
+  x.cluster.staged.truncate(0u64)
+  x.cluster.emissions = 0u64
+  x.cluster.round = x.cluster.round+1u64
+  x.cluster.phase = REPORTING
+  true
+}
+
+private fun settle(net: &mut Net, clock: &mut Clock, out: &mut Out, ch: &mut Channel,
+                   p: &Program, x: &mut Execution): Bool {
+  x.cluster.phase = EXCHANGING
+  var seen = 0u64
+  for (i in 0u64 until x.cluster.workers.len+1u64) {
+    val b = receive(net,clock,ch)
+    if (canonical(b,ch,COMMITTED,x.cluster.round)) { return install(net,clock,ch,x,b) }
+    val m = decodeEnvelope(b)
+    if (m.src >= x.cluster.workers.len || (seen & (1u64 << m.src)) != 0u64 ||
+        !batch(net,clock,out,ch,p,x,m)) { return false }
+    seen = seen | (1u64 << m.src)
+  }
+  false
+}
+
+fun runOwner(net: &mut Net, clock: &mut Clock, out: &mut Out, ch: &mut Channel,
+             p: &Program, x: &mut Execution): Bool {
+  val id = ch.owner
+  if (x.trace.status != PASS || id >= x.cluster.workers.len || x.cluster.phase != REPORTING ||
+      ch.run != x.cluster.runId || ch.epoch != x.cluster.epoch || ch.socket == 0u64) { return false }
+  for (i in 0u64 until x.cluster.workers.len) {
+    if (i != id) { x.cluster.workers[i].queue = worker(0u32) }
+  }
+  val hi = control(ch,HELLO,0u64,x.cluster.workers.len,x.cluster.ledger.len,x.cluster.budget)
+  if (!transmit(net,clock,out,ch,hi)) { return false }
+  for (round in 0u64 until x.cluster.budget+1u64) {
+    val t = peekWorker(x.cluster.workers[id].queue).tick
+    val head = control(ch,HEAD,round,t,x.cluster.completed,x.cluster.ledger.len)
+    if (!transmit(net,clock,out,ch,head)) { return false }
+    val g = receive(net,clock,ch)
+    if (canonical(g,ch,STOP,round)) {
+      if (t != EMPTY || x.cluster.workers[id].queue.registered != x.cluster.completed ||
+          fields(g,0u64) != x.cluster.ledger.len || fields(g,1u64) != x.cluster.completed ||
+          fields(g,2u64) != 0u64) { return false }
+      if (!transmit(net,clock,out,ch,control(ch,STOPPED,round,x.cluster.completed,0u64,0u64))) {
+        return false
+      }
+      x.cluster.phase = DRAINED
+      return true
+    }
+    if (!canonical(g,ch,GRANTED,round)) { return false }
+    val tick = fields(g,0u64)
+    if (!acceptsGrant(x.cluster.tick,t,tick) || fields(g,1u64) != x.cluster.ledger.len ||
+        fields(g,2u64) != 0u64) { return false }
+    x.depth = if (round > 0u64 && x.cluster.tick == tick) { x.depth+1u64 } else { 0u64 }
+    x.cluster.phase = RUNNING
+    x.cluster.tick = tick
+    for (j in 0u64 until x.cluster.budget) {
+      val rank = dispatchEvent(x.cluster,id,round)
+      if (rank == NO_RANK) { break }
+      if (!applyRule(p,x,id,rank) || !observe(net,clock,out,ch,x,rank)) { return false }
+    }
+    if (!sealWave(x.cluster,id,round)) { return false }
+    val seal = control(ch,SEALED,round,tick,x.cluster.completed,x.cluster.emissions)
+    if (!transmit(net,clock,out,ch,seal) || !settle(net,clock,out,ch,p,x)) { return false }
+  }
+  false
+}

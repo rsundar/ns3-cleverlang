@@ -1,0 +1,10 @@
+[package]
+name = "processtest"
+
+[deps]
+processwaves = { path = "../../../cluster" }
+causaltest = { path = "../causal" }
+causalmodel = { path = "../../../acceptance/causal" }
+causal = { path = "../../../causal" }
+waves = { path = "../../../distributed" }
+actors = { path = "../../../actors" }

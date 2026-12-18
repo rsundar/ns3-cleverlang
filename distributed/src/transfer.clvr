@@ -99,7 +99,7 @@ private fun classify(r: &Route, m: &Envelope): U64 {
 
 // Keep only validated deliveries in the destination staging buffer. Rank by
 // parent and callback-local ordinal, never by route or delivery order.
-private fun stage(s: &mut Cluster, child: Child) {
+fun stageChild(s: &mut Cluster, child: Child) {
   var pos = s.staged.len
   s.staged.push(child)
   while (pos > 0u64) decreases (pos) {
@@ -126,7 +126,7 @@ fun receiveTransfer(s: &mut Cluster, lane: U64, m: Envelope): U64 {
   val status = classify(s.links[lane],m)
   if (status != ACCEPTED) { return status }
   if (m.kind == RECORD) {
-    stage(s,m.child)
+    stageChild(s,m.child)
     s.links[lane].received = m.sequence
     s.links[lane].dataSlot = noEnvelope()
   } else {

@@ -94,6 +94,8 @@ Check every transition on small cases. For long runs stream per-node digests and
 
 The [virtual fault campaign guide](../distributed/recovery.md) documents Phase 4 scenarios, proof bounds, artifacts and replay commands.
 
+The [process verification guide](../cluster/README.md) covers Phase 5 loopback tests, exact frame comparison and scaling measurements. The cross-machine campaign is pending.
+
 Proposed paths are relative to the repository root. Keep the implementation in CleverLang, with C for native host integration and Python for builds, artifacts and running independent seeds.
 
 | Stage | Deliverable | Exit criterion |
