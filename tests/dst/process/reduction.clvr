@@ -1,0 +1,87 @@
+package processtest
+import processwaves.*
+import waves.*
+
+law repeated_part_is_inert(want: U64, got: U64, part: U64):
+  !freshPart(want,got | part,part)
+  proof by bv
+
+law no_foreign_votes(want: U64, got: U64, part: U64):
+  !freshPart(want,got,part) || ((part & want) == part && (part & got) == 0u64)
+  proof by bv
+
+law strict_vote_progress(want: U64, got: U64, part: U64):
+  !freshPart(want,got,part) || (got | part) > got
+  proof by bv
+
+law partial_cannot_finish(want: U64, got: U64, part: U64):
+  !freshPart(want,got,part) || (got & want) != got ||
+  (((got | part) == want) == ((want ^ got) == part))
+  proof by bv
+
+law independent_groups_commute(want: U64, got: U64, a: U64, b: U64):
+  !freshPart(want,got,a) || !freshPart(want,got | a,b) ||
+  (freshPart(want,got,b) && freshPart(want,got | b,a) && (got | a | b) == (got | b | a))
+  proof by bv
+
+law minimum_is_exact(a: U64, b: U64):
+  leastTick(a,b) <= a && leastTick(a,b) <= b && (leastTick(a,b) == a || leastTick(a,b) == b)
+  proof by bv
+
+law empty_iff_all_idle(a: U64, b: U64):
+  (leastTick(a,b) == NO_RANK) == (a == NO_RANK && b == NO_RANK)
+  proof by bv
+
+law safe_total(a: U64, b: U64):
+  a > MAX_REGISTRATIONS || b > MAX_REGISTRATIONS -% a ||
+  (a +% b <= MAX_REGISTRATIONS && a +% b >= a && a +% b >= b)
+  proof by bv
+
+fun partitioned(): Bool {
+  for (n in 1u64 until MAX_WORKERS+1u64) {
+    val span = spanFor(n)
+    if (span == 0u64 || span > 4u64) { return false }
+    val groups = (n+span-1u64)/span
+    if (groups == 0u64 || groups > 2u64) { return false }
+    var covered = 0u64
+    for (g in 0u64 until groups) {
+      val end = groupEnd(n,span,g)
+      if (g*span >= end || end > n) { return false }
+      val part = groupMask(g*span,end)
+      if (!freshPart(groupMask(0u64,n),covered,part)) { return false }
+      for (id in 0u64 until n) {
+        if (((part & (1u64 << id)) != 0u64) != (id/span == g)) { return false }
+      }
+      covered = covered | part
+    }
+    if (covered != (1u64 << n)-1u64) { return false }
+  }
+  true
+}
+
+law exact_partition(): partitioned() proof by decide
+
+fun routesDistinct(): Bool {
+  var seen = 0u64
+  for (i in 0u64 until MAX_WORKERS) {
+    for (j in 0u64 until MAX_WORKERS) {
+      val bit = laneBit(i,j)
+      if (!freshPart(NO_RANK,seen,bit)) { return false }
+      seen = seen | bit
+    }
+  }
+  seen == NO_RANK
+}
+
+law all_receipt_slots_distinct(): routesDistinct() proof by decide
+
+test "invalid and overlapping groups cannot change a reduction" {
+  var v = votes()
+  check(addVote(v,7u64,3u64,17u64,2u64))
+  check(!addVote(v,7u64,6u64,0u64,1u64))
+  check(!addVote(v,7u64,8u64,0u64,1u64))
+  check(!addVote(v,7u64,4u64,0u64,MAX_REGISTRATIONS))
+  check(v == Votes(3u64,17u64,2u64) && !completeVotes(v,7u64))
+  check(addVote(v,7u64,4u64,0u64,1u64) && completeVotes(v,7u64))
+  check(v == Votes(7u64,0u64,3u64))
+}

@@ -6,13 +6,16 @@ import actors.readWord
 
 // The coordinator mirrors queue metadata to check reports and rank ownership.
 // It never evaluates a rule or supplies the next dispatch rank to a worker.
-fun acceptOwners(net: &mut Net, clock: &mut Clock, listener: U64, opt: Options,
-                 x: &Execution, peers: &mut Buf<Channel>): Bool {
-  if (!validOptions(opt) || x.trace.status != PASS || x.cluster.phase != REPORTING ||
-      opt.run != x.cluster.runId || opt.epoch != x.cluster.epoch || peers.len != 0u64) { return false }
-  val n = x.cluster.workers.len
-  for (i in 0u64 until n) { peers.push(channel(0u64,i,opt)) }
-  for (i in 0u64 until n) {
+// Connection arrival order never assigns an owner. Each listener admits
+// exactly its configured interval of global worker IDs or manager IDs.
+fun acceptPeers(net: &mut Net, clock: &mut Clock, listener: U64, opt: Options, n: U64,
+                roots: U64, budget: U64, start: U64, end: U64, managers: Bool,
+                peers: &mut Buf<Channel>): Bool {
+  if (!validOptions(opt) || n == 0u64 || n > MAX_WORKERS || start >= end || end > n ||
+      roots > budget || budget > MAX_REGISTRATIONS || peers.len != 0u64) { return false }
+  val op = if (managers) { JOIN_GROUP } else { HELLO }
+  for (i in start until end) { peers.push(channel(0u64,i,opt)) }
+  for (i in start until end) {
     if (!waitSocket(net,listener,1u64,opt.timeout)) { return false }
     val socket = net.accept(listener)
     if (socket == 0u64) { return false }
@@ -23,32 +26,41 @@ fun acceptOwners(net: &mut Net, clock: &mut Clock, listener: U64, opt: Options,
     var ch = channel(socket,0u64,opt)
     val hi = receive(net,clock,ch)
     if (hi.len == WAVE_BYTES) { ch.owner = readWord(hi,40u64) }
-    if (ch.owner >= n || peers[ch.owner].socket != 0u64 || !canonical(hi,ch,HELLO,0u64) ||
-        fields(hi,0u64) != n || fields(hi,1u64) != x.cluster.ledger.len ||
-        fields(hi,2u64) != x.cluster.budget) {
+    if (ch.owner < start || ch.owner >= end || peers[ch.owner-start].socket != 0u64 ||
+        !matchesControl(hi,ch,op,0u64,n,roots,budget)) {
       net.close(socket)
       return false
     }
-    peers[ch.owner] = ch
+    peers[ch.owner-start] = ch
   }
   true
 }
 
+fun acceptOwners(net: &mut Net, clock: &mut Clock, listener: U64, opt: Options,
+                 x: &Execution, peers: &mut Buf<Channel>): Bool =
+  x.trace.status == PASS && x.cluster.phase == REPORTING && opt.run == x.cluster.runId &&
+  opt.epoch == x.cluster.epoch && acceptPeers(net,clock,listener,opt,x.cluster.workers.len,
+    x.cluster.ledger.len,x.cluster.budget,0u64,x.cluster.workers.len,false,peers)
+
 private fun collect(net: &mut Net, clock: &mut Clock, ch: &mut Channel,
-                    x: &mut Execution, p: &Program): Bool {
-  val id = ch.owner
+                    x: &mut Execution, p: &Program, id: U64, tree: Bool): Bool {
   val round = x.cluster.round
   val before = x.cluster.emissions
   var seq = Buf<U64>()
   for (i in 0u64 until x.cluster.workers.len) { seq.push(0u64) }
   for (j in 0u64 until x.cluster.budget+1u64) {
+    // In tree mode the mirror identifies each complete owner prefix.
+    // Only the final group seal can authorize the transfer phase.
+    if (tree && peekWorker(x.cluster.workers[id].queue).tick > x.cluster.tick) {
+      return sealWave(x.cluster,id,round)
+    }
     val b = receive(net,clock,ch)
-    if (canonical(b,ch,SEALED,round)) {
+    if (!tree && canonical(b,ch,SEALED,round)) {
       return fields(b,0u64) == x.cluster.tick &&
         fields(b,1u64) == x.cluster.workers[id].queue.processed &&
         fields(b,2u64) == x.cluster.emissions-before && sealWave(x.cluster,id,round)
     }
-    if (!identified(b,ch,OBSERVED,round)) { return false }
+    if (!identifiedAs(b,ch,id,OBSERVED,round)) { return false }
     val rank = dispatchEvent(x.cluster,id,round)
     if (rank == NO_RANK || rank != fields(b,0u64) || fields(b,7u64) != x.cluster.tick) { return false }
     val ctx = x.cluster.ledger[rank].context.toU64()
@@ -93,27 +105,44 @@ private fun relay(net: &mut Net, clock: &mut Clock, out: &mut Out, ch: &mut Chan
 }
 
 private fun exchange(net: &mut Net, clock: &mut Clock, out: &mut Out,
-                     peers: &mut Buf<Channel>, x: &mut Execution): Bool {
+                     peers: &mut Buf<Channel>, x: &mut Execution, span: U64, tree: Bool): Bool {
   if (!beginTransfers(x.cluster)) { return false }
   val round = x.cluster.round
   val base = x.cluster.ledger.len
   var counts = Buf<U64>()
-  for (i in 0u64 until peers.len) { counts.push(0u64) }
+  var lanes = Buf<U64>()
+  for (i in 0u64 until peers.len) { counts.push(0u64); lanes.push(0u64) }
   for (i in 0u64 until x.cluster.links.len) {
     val dst = x.cluster.links[i].dst
-    counts[dst] = counts[dst] + x.cluster.links[i].outbox.len
-    if (!relay(net,clock,out,peers[dst],x.cluster,i)) { return false }
+    val g = dst/span
+    counts[g] = counts[g] + x.cluster.links[i].outbox.len
+    lanes[g] = lanes[g] | laneBit(x.cluster.links[i].src,dst)
+    if (!relay(net,clock,out,peers[g],x.cluster,i)) { return false }
   }
   // Each destination receives routes in link order. The return stream
   // has at most one fixed-size receipt per source, at most MAX_WORKERS.
   for (i in 0u64 until peers.len) {
+    if (tree && lanes[i] != 0u64) {
+      val end = control(peers[i],ROUTES_END,round,lanes[i],counts[i],x.cluster.tick)
+      if (!bufferFrame(net,clock,out,peers[i],end)) { return false }
+    }
     if (!flushFrames(net,clock,out,peers[i])) { return false }
   }
   for (i in 0u64 until x.cluster.links.len) {
     val dst = x.cluster.links[i].dst
-    val ack = decodeEnvelope(receive(net,clock,peers[dst]))
+    val ack = decodeEnvelope(receive(net,clock,peers[dst/span]))
     if (ack.kind != RECEIPT || ack.src != dst || receiveTransfer(x.cluster,i,ack) != ACCEPTED) {
       return false
+    }
+  }
+  if (tree) {
+    for (i in 0u64 until peers.len) {
+      if (lanes[i] != 0u64) {
+        val proof = receive(net,clock,peers[i])
+        if (!matchesControl(proof,peers[i],GROUP_SETTLED,round,lanes[i],counts[i],x.cluster.tick)) {
+          return false
+        }
+      }
     }
   }
   if (!commitProgram(x)) { return false }
@@ -124,8 +153,8 @@ private fun exchange(net: &mut Net, clock: &mut Clock, out: &mut Out,
   for (rank in base until x.cluster.ledger.len) {
     val b = x.trace.births[rank]
     val dst = x.cluster.placement[b.event.context.toU64()]
-    val m = control(peers[dst],ASSIGNED,round,rank,b.parent,b.ordinal)
-    if (!bufferFrame(net,clock,out,peers[dst],m)) { return false }
+    val m = controlFor(peers[dst/span],dst,ASSIGNED,round,rank,b.parent,b.ordinal)
+    if (!bufferFrame(net,clock,out,peers[dst/span],m)) { return false }
   }
   for (i in 0u64 until peers.len) {
     if (!flushFrames(net,clock,out,peers[i])) { return false }
@@ -159,10 +188,74 @@ fun coordinateOwners(net: &mut Net, clock: &mut Clock, out: &mut Out,
         if (!canonical(b,peers[i],STOPPED,round) ||
             fields(b,0u64) != x.cluster.workers[i].queue.processed ||
             fields(b,1u64) != 0u64 || fields(b,2u64) != 0u64) { return false }
-      } else if (!collect(net,clock,peers[i],x,p)) { return false }
+      } else if (!collect(net,clock,peers[i],x,p,i,false)) { return false }
     }
     if (done) { return true }
-    if (!exchange(net,clock,out,peers,x)) { return false }
+    if (!exchange(net,clock,out,peers,x,1u64,false)) { return false }
+  }
+  false
+}
+
+// The independent queue mirror bounds each callback stream and certifies
+// each reported minimum. Never grant on a partial roster or a bare minimum.
+fun coordinateGroups(net: &mut Net, clock: &mut Clock, out: &mut Out,
+                     peers: &mut Buf<Channel>, p: &Program, x: &mut Execution): Bool {
+  val n = x.cluster.workers.len
+  val span = spanFor(n)
+  if (n == 0u64 || n > MAX_WORKERS || peers.len != (n+span-1u64)/span ||
+      x.cluster.phase != REPORTING || x.trace.status != PASS) { return false }
+  val all = groupMask(0u64,n)
+  for (round in 0u64 until x.cluster.budget+1u64) {
+    var v = votes()
+    var totals = Buf<U64>()
+    for (g in 0u64 until peers.len) {
+      val end = groupEnd(n,span,g)
+      val mask = groupMask(g*span,end)
+      val b = receive(net,clock,peers[g])
+      var expected = votes()
+      var heads = Buf<U64>()
+      for (i in g*span until end) {
+        val t = peekWorker(x.cluster.workers[i].queue).tick
+        heads.push(t)
+        if (!addVote(expected,mask,1u64 << i,t,x.cluster.workers[i].queue.processed)) { return false }
+      }
+      if (peers[g].owner != g || !completeVotes(expected,mask) ||
+          !checkSummary(b,peers[g],round,expected,x.cluster.ledger.len,heads) ||
+          !addVote(v,all,fields(b,0u64),fields(b,1u64),fields(b,2u64))) { return false }
+      totals.push(expected.total)
+      for (i in g*span until end) { if (!report(x.cluster,i,round)) { return false } }
+    }
+    if (!completeVotes(v,all) || v.total != x.cluster.completed ||
+        v.minimum != branchAt(x.cluster,HEADS,1u64).minimum || !grantProgram(x)) { return false }
+    val done = x.cluster.phase == DRAINED
+    for (g in 0u64 until peers.len) {
+      val m = if (done) { control(peers[g],STOP,round,x.cluster.ledger.len,totals[g],0u64) }
+              else { control(peers[g],GRANTED,round,v.minimum,x.cluster.ledger.len,0u64) }
+      if (!transmit(net,clock,out,peers[g],m)) { return false }
+    }
+    var sealed = votes()
+    for (g in 0u64 until peers.len) {
+      val end = groupEnd(n,span,g)
+      val mask = groupMask(g*span,end)
+      if (done) {
+        val b = receive(net,clock,peers[g])
+        if (!matchesControl(b,peers[g],GROUP_DONE,round,mask,totals[g],x.cluster.ledger.len) ||
+            !addVote(sealed,all,mask,NO_RANK,totals[g])) { return false }
+      } else {
+        val before = x.cluster.emissions
+        var total = 0u64
+        for (id in g*span until end) {
+          if (!collect(net,clock,peers[g],x,p,id,true)) { return false }
+          total = total+x.cluster.workers[id].queue.processed
+        }
+        val b = receive(net,clock,peers[g])
+        if (!matchesControl(b,peers[g],GROUP_SEAL,round,mask,total,x.cluster.emissions-before) ||
+            !addVote(sealed,all,mask,x.cluster.tick,total)) { return false }
+      }
+    }
+    if (!completeVotes(sealed,all) || sealed.total != x.cluster.completed) { return false }
+    if (done) { return true }
+    if (!exchange(net,clock,out,peers,x,span,true)) { return false }
   }
   false
 }

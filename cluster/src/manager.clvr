@@ -1,0 +1,187 @@
+package processwaves
+import waves.*
+import actors.readWord
+
+// Managers have no event heap, callback interpreter or simulation clock.
+// Retain per-owner counts to validate individual reports before folding.
+private fun forwardWork(net: &mut Net, clock: &mut Clock, out: &mut Out,
+                        up: &mut Channel, leaves: &mut Buf<Channel>, done: &mut Buf<U64>,
+                        round: U64, tick: U64, ledger: U64, budget: U64, roster: U64): Bool {
+  var v = votes()
+  var emitted = 0u64
+  for (i in 0u64 until leaves.len) {
+    val id = leaves[i].owner
+    val before = emitted
+    for (j in 0u64 until budget+1u64) {
+      val b = receive(net,clock,leaves[i])
+      if (matchesControl(b,leaves[i],SEALED,round,tick,done[i],emitted-before)) {
+        if (!addVote(v,roster,1u64 << id,tick,done[i])) { return false }
+        break
+      }
+      if (!identified(b,leaves[i],OBSERVED,round) || fields(b,7u64) != tick ||
+          done[i] >= ledger || fields(b,5u64) > budget-ledger-emitted ||
+          !bufferFrame(net,clock,out,up,b)) { return false }
+      done[i] = done[i]+1u64
+      for (k in 0u64 until fields(b,5u64)) {
+        val child = receive(net,clock,leaves[i])
+        val m = decodeEnvelope(child)
+        if (m.kind != RECORD || m.src != id || m.child.parent != fields(b,0u64) ||
+            m.child.ordinal != k || !sameSession(up.run,up.epoch,round,m.runId,m.epoch,m.round) ||
+            !bufferFrame(net,clock,out,up,child)) { return false }
+        emitted = emitted+1u64
+      }
+    }
+  }
+  return completeVotes(v,roster) && v.total <= ledger &&
+    transmit(net,clock,out,up,control(up,GROUP_SEAL,round,v.seen,v.total,emitted))
+}
+
+// A route list is bounded by the number of source/destination pairs.
+// Never generate a receipt here. Flush all destinations before reading
+// their actual receipts, in the order the root sent their manifests.
+private fun distribute(net: &mut Net, clock: &mut Clock, out: &mut Out,
+                       up: &mut Channel, leaves: &mut Buf<Channel>, counts: &mut Buf<U64>,
+                       n: U64, round: U64, tick: U64, room: U64): Bytes {
+  val start = leaves[0u64].owner
+  var routes = Buf<Envelope>()
+  var mask = 0u64
+  var total = 0u64
+  for (i in 0u64 until n*leaves.len+1u64) {
+    val b = receive(net,clock,up)
+    if (routes.len == 0u64 && canonical(b,up,COMMITTED,round)) { return b }
+    if (mask != 0u64 && matchesControl(b,up,ROUTES_END,round,mask,total,tick)) {
+      for (j in 0u64 until leaves.len) {
+        if (!flushFrames(net,clock,out,leaves[j])) { return Bytes() }
+      }
+      var seen = 0u64
+      for (j in 0u64 until routes.len) {
+        val m = routes[j]
+        val ack = receive(net,clock,leaves[m.dst-start])
+        val bit = laneBit(m.src,m.dst)
+        if (!freshPart(mask,seen,bit) ||
+            decodeEnvelope(ack) != Envelope(RECEIPT,up.run,up.epoch,round,m.dst,m.src,m.sequence,noChild()) ||
+            !bufferFrame(net,clock,out,up,ack)) { return Bytes() }
+        seen = seen | bit
+      }
+      if (seen != mask || !transmit(net,clock,out,up,control(up,GROUP_SETTLED,round,seen,total,tick))) {
+        return Bytes()
+      }
+      return receive(net,clock,up)
+    }
+    val m = decodeEnvelope(b)
+    if (m.kind != MANIFEST || !sameSession(up.run,up.epoch,round,m.runId,m.epoch,m.round) ||
+        m.src >= n || m.dst < start || m.dst >= start+leaves.len ||
+        m.sequence == 0u64 || m.sequence > room-total) { return Bytes() }
+    val bit = laneBit(m.src,m.dst)
+    val dest = m.dst-start
+    if ((mask & bit) != 0u64 || !bufferFrame(net,clock,out,leaves[dest],b)) { return Bytes() }
+    mask = mask | bit
+    routes.push(m)
+    total = total+m.sequence
+    counts[dest] = counts[dest]+m.sequence
+    for (j in 0u64 until m.sequence) {
+      val record = receive(net,clock,up)
+      val r = decodeEnvelope(record)
+      if (r.kind != RECORD || r.src != m.src || r.dst != m.dst || r.sequence != j+1u64 ||
+          !sameSession(up.run,up.epoch,round,r.runId,r.epoch,r.round) ||
+          !bufferFrame(net,clock,out,leaves[dest],record)) { return Bytes() }
+    }
+  }
+  Bytes()
+}
+
+private fun assignGroup(net: &mut Net, clock: &mut Clock, out: &mut Out,
+                        up: &mut Channel, leaves: &mut Buf<Channel>, n: U64, round: U64,
+                        tick: U64, ledger: U64, budget: U64): U64 {
+  var counts = Buf<U64>()
+  for (i in 0u64 until leaves.len) { counts.push(0u64) }
+  val b = distribute(net,clock,out,up,leaves,counts,n,round,tick,budget-ledger)
+  if (!canonical(b,up,COMMITTED,round)) { return NO_RANK }
+  val next = fields(b,0u64)
+  var total = 0u64
+  for (i in 0u64 until leaves.len) { total = total+counts[i] }
+  if (next < ledger+total || next > budget || fields(b,1u64) != total || fields(b,2u64) != tick) {
+    return NO_RANK
+  }
+  for (i in 0u64 until leaves.len) {
+    val c = control(leaves[i],COMMITTED,round,next,counts[i],tick)
+    if (!bufferFrame(net,clock,out,leaves[i],c)) { return NO_RANK }
+  }
+  val start = leaves[0u64].owner
+  var first = ledger
+  for (i in 0u64 until total) {
+    val a = receive(net,clock,up)
+    if (a.len != WAVE_BYTES) { return NO_RANK }
+    val id = readWord(a,40u64)
+    if (id < start || id >= start+leaves.len || counts[id-start] == 0u64 ||
+        !canonical(a,leaves[id-start],ASSIGNED,round) || !acceptsRank(first,fields(a,0u64),next) ||
+        !bufferFrame(net,clock,out,leaves[id-start],a)) { return NO_RANK }
+    first = fields(a,0u64)+1u64
+    counts[id-start] = counts[id-start]-1u64
+  }
+  for (i in 0u64 until leaves.len) {
+    if (counts[i] != 0u64 || !flushFrames(net,clock,out,leaves[i])) { return NO_RANK }
+  }
+  next
+}
+
+data GroupProgress(val round: U64, val completed: U64)
+
+fun manageGroup(net: &mut Net, clock: &mut Clock, out: &mut Out, up: &mut Channel,
+                leaves: &mut Buf<Channel>, n: U64, roots: U64, budget: U64, progress: &mut GroupProgress): Bool {
+  if (n == 0u64 || n > MAX_WORKERS || roots > budget || budget > MAX_REGISTRATIONS ||
+      up.owner >= n || leaves.len == 0u64) { return false }
+  val start = up.owner*spanFor(n)
+  val end = groupEnd(n,spanFor(n),up.owner)
+  if (start >= end || leaves.len != end-start) { return false }
+  val roster = groupMask(start,end)
+  var done = Buf<U64>()
+  for (i in 0u64 until leaves.len) {
+    if (leaves[i].owner != start+i) { return false }
+    done.push(0u64)
+  }
+  if (!bufferFrame(net,clock,out,up,control(up,JOIN_GROUP,0u64,n,roots,budget))) { return false }
+  var ledger = roots
+  var prior = 0u64
+  for (round in 0u64 until budget+1u64) {
+    var v = votes()
+    var heads = Buf<U64>()
+    for (i in 0u64 until leaves.len) {
+      val b = receive(net,clock,leaves[i])
+      if (!canonical(b,leaves[i],HEAD,round) || fields(b,1u64) != done[i] || fields(b,2u64) != ledger ||
+          !addVote(v,roster,1u64 << leaves[i].owner,fields(b,0u64),done[i])) { return false }
+      heads.push(fields(b,0u64))
+    }
+    if (!completeVotes(v,roster) || v.total > ledger ||
+        !transmit(net,clock,out,up,headSummary(up,round,v,ledger,heads))) { return false }
+    val g = receive(net,clock,up)
+    val stop = matchesControl(g,up,STOP,round,ledger,v.total,0u64)
+    if (stop) {
+      if (v.minimum != NO_RANK) { return false }
+    } else if (!canonical(g,up,GRANTED,round) || fields(g,1u64) != ledger || fields(g,2u64) != 0u64 ||
+               !acceptsGrant(prior,v.minimum,fields(g,0u64))) { return false }
+    val tick = fields(g,0u64)
+    for (i in 0u64 until leaves.len) {
+      val cmd = if (stop) { control(leaves[i],STOP,round,ledger,done[i],0u64) }
+                else { control(leaves[i],GRANTED,round,tick,ledger,0u64) }
+      if (!transmit(net,clock,out,leaves[i],cmd)) { return false }
+    }
+    if (stop) {
+      var drained = votes()
+      for (i in 0u64 until leaves.len) {
+        val d = receive(net,clock,leaves[i])
+        if (!matchesControl(d,leaves[i],STOPPED,round,done[i],0u64,0u64) ||
+            !addVote(drained,roster,1u64 << leaves[i].owner,NO_RANK,done[i])) { return false }
+      }
+      progress.completed = drained.total
+      return completeVotes(drained,roster) &&
+        transmit(net,clock,out,up,control(up,GROUP_DONE,round,roster,drained.total,ledger))
+    }
+    if (!forwardWork(net,clock,out,up,leaves,done,round,tick,ledger,budget,roster)) { return false }
+    ledger = assignGroup(net,clock,out,up,leaves,n,round,tick,ledger,budget)
+    if (ledger == NO_RANK) { return false }
+    prior = tick
+    progress.round = round+1u64
+  }
+  false
+}

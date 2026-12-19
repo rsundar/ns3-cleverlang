@@ -63,65 +63,107 @@ fun main(io: Io) {
   val port = readWord(cfg,80u64)
   val family = readWord(cfg,88u64)
   val budget = readWord(cfg,96u64)
-  if (!validOptions(opt) || n == 0u64 || n > MAX_WORKERS || id >= n || role > 1u64 ||
+  if (!validOptions(opt) || n == 0u64 || n > MAX_WORKERS || id >= n || role > 3u64 ||
       budget == 0u64 || budget > MAX_REGISTRATIONS || family > 7u64) { return }
   val p = workload(family,seed)
-  var placement = assigned(p.initial.len,n,layout)
-  if (family == 5u64 || family == 7u64) {
-    for (i in 0u64 until placement.len) { placement[i] = i % n }
-  }
-  var x = startProgram(p,placement,n,budget,opt.run,opt.epoch)
-  if (x.trace.status != PASS) { return }
+  // 0 flat root, 1 leaf, 2 tree root, 3 group manager.
+  val span = spanFor(n)
+  val groups = (n+span-1u64)/span
+  if (role == 3u64 && id >= groups) { return }
+  var progress = GroupProgress(0u64,0u64)
+  var phase = ABORTED
   var good = false
   var sent = 0u64
   var received = 0u64
   var blocked = 0u64
   var elapsed = 0u64
-  if (role == 0u64) {
+  if (role == 3u64) {
     val listener = net.listen(0u64)
     if (listener == 0u64) { return }
-    val bound = net.port(listener)
-    err.printU64(bound)
-    var peers = Buf<Channel>()
-    val connected = acceptOwners(net,clock,listener,opt,x,peers)
+    err.printU64(net.port(listener))
+    var leaves = Buf<Channel>()
+    val ready = acceptPeers(net,clock,listener,opt,n,p.roots.len,budget,id*span,groupEnd(n,span,id),false,leaves)
     net.close(listener)
-    if (connected) {
-      val start = clock.now()
-      good = coordinateOwners(net,clock,out,peers,p,x)
-      elapsed = clock.now() - start
+    if (ready) {
+      val c = net.connectTimeout(b"127.0.0.1",port,opt.timeout)
+      if (c != 0u64) {
+        var up = channel(c,id,opt)
+        if (net.setNonBlock(c) != fsFail && net.setNoDelay(c,1u64) != fsFail) {
+          val start = clock.now()
+          good = manageGroup(net,clock,out,up,leaves,n,p.roots.len,budget,progress)
+          elapsed = clock.now()-start
+        }
+        net.close(c)
+        sent = up.sent
+        received = up.received
+        blocked = up.blocked
+      }
     }
-    for (i in 0u64 until peers.len) {
-      if (peers[i].socket != 0u64) { net.close(peers[i].socket) }
-      sent = sent + peers[i].sent
-      received = received + peers[i].received
-      blocked = blocked + peers[i].blocked
+    for (i in 0u64 until leaves.len) {
+      if (leaves[i].socket != 0u64) { net.close(leaves[i].socket) }
+      sent = sent+leaves[i].sent
+      received = received+leaves[i].received
+      blocked = blocked+leaves[i].blocked
     }
-    // Compute the independent reference only after all processes have
-    // finished their simulation. Include neither oracle nor setup in timing.
-    if (good) { good = sameHistory(referenceRun(p,budget),finishProgram(x),0u64) }
+    if (good) { phase = DRAINED }
   } else {
-    val c = net.connectTimeout(b"127.0.0.1",port,opt.timeout)
-    if (c == 0u64) { return }
-    var ch = channel(c,id,opt)
-    if (net.setNonBlock(c) != fsFail && net.setNoDelay(c,1u64) != fsFail) {
-      val start = clock.now()
-      good = runOwner(net,clock,out,ch,p,x)
-      elapsed = clock.now()-start
+    var placement = assigned(p.initial.len,n,layout)
+    if (family == 5u64 || family == 7u64) {
+      for (i in 0u64 until placement.len) { placement[i] = i % n }
     }
-    net.close(c)
-    sent = ch.sent
-    received = ch.received
-    blocked = ch.blocked
+    var x = startProgram(p,placement,n,budget,opt.run,opt.epoch)
+    if (x.trace.status != PASS) { return }
+    if (role != 1u64) {
+      val listener = net.listen(0u64)
+      if (listener == 0u64) { return }
+      val bound = net.port(listener)
+      err.printU64(bound)
+      var peers = Buf<Channel>()
+      val connected = if (role == 2u64) {
+        acceptPeers(net,clock,listener,opt,n,p.roots.len,budget,0u64,groups,true,peers)
+      } else { acceptOwners(net,clock,listener,opt,x,peers) }
+      net.close(listener)
+      if (connected) {
+        val start = clock.now()
+        good = if (role == 2u64) { coordinateGroups(net,clock,out,peers,p,x) }
+               else { coordinateOwners(net,clock,out,peers,p,x) }
+        elapsed = clock.now() - start
+      }
+      for (i in 0u64 until peers.len) {
+        if (peers[i].socket != 0u64) { net.close(peers[i].socket) }
+        sent = sent + peers[i].sent
+        received = received + peers[i].received
+        blocked = blocked + peers[i].blocked
+      }
+      // Compute the independent reference only after all processes have
+      // finished their simulation. Include neither oracle nor setup in timing.
+      if (good) { good = sameHistory(referenceRun(p,budget),finishProgram(x),0u64) }
+    } else {
+      val c = net.connectTimeout(b"127.0.0.1",port,opt.timeout)
+      if (c == 0u64) { return }
+      var ch = channel(c,id,opt)
+      if (net.setNonBlock(c) != fsFail && net.setNoDelay(c,1u64) != fsFail) {
+        val start = clock.now()
+        good = runOwner(net,clock,out,ch,p,x)
+        elapsed = clock.now()-start
+      }
+      net.close(c)
+      sent = ch.sent
+      received = ch.received
+      blocked = ch.blocked
+    }
+    progress.completed = x.cluster.completed
+    progress.round = x.cluster.round
+    if (good) { phase = x.cluster.phase }
   }
-  if (!good) { x.cluster.phase = ABORTED }
   var summary = Bytes()
   pushWord(summary,if (good) { 1u64 } else { 0u64 })
-  pushWord(summary,x.cluster.completed)
-  pushWord(summary,x.cluster.round)
+  pushWord(summary,progress.completed)
+  pushWord(summary,progress.round)
   pushWord(summary,sent)
   pushWord(summary,received)
   pushWord(summary,blocked)
   pushWord(summary,elapsed)
-  pushWord(summary,x.cluster.phase)
+  pushWord(summary,phase)
   out.write(summary)
 }

@@ -1,0 +1,93 @@
+package grouptest
+import processwaves.*
+import waves.*
+
+// An independent flat specification. Three values represent equal/same
+// tick, future and idle. Unequal counts detect omission or double counting.
+private fun flat(n: U64, mask: U64, assignment: U64): Votes {
+  var head = NO_RANK
+  var total = 0u64
+  var digits = assignment
+  for (i in 0u64 until n) {
+    if ((mask & (1u64 << i)) != 0u64) {
+      val digit = digits%3u64
+      val tick = if (digit == 0u64) { 0u64 } else if (digit == 1u64) { 7u64 } else { NO_RANK }
+      if (tick < head) { head = tick }
+      total = total+(1u64 << i)
+    }
+    digits = digits/3u64
+  }
+  Votes(mask,head,total)
+}
+
+data Coverage(val states: U64, val edges: U64, val ends: U64)
+
+// Low n bits record leaf deliveries. Higher bits record summaries
+// delivered to the root. Each enabled edge strictly increases the key.
+private fun explore(n: U64, assignment: U64, result: &mut Coverage): Bool {
+  val span = spanFor(n)
+  val groups = (n+span-1u64)/span
+  val limit = 1u64 << (n+groups)
+  val all = (1u64 << n)-1u64
+  var ref = Buf<Votes>()
+  var reach = Buf<Bool>()
+  for (i in 0u64 until all+1u64) { ref.push(flat(n,i,assignment)) }
+  for (i in 0u64 until limit) { reach.push(i == 0u64) }
+  for (key in 0u64 until limit) {
+    val leaves = key & all
+    var delivered = 0u64
+    for (g in 0u64 until groups) {
+      if ((key & (1u64 << (n+g))) != 0u64) {
+        delivered = delivered | groupMask(g*span,groupEnd(n,span,g))
+      }
+    }
+    if (reach[key] != ((delivered & leaves) == delivered)) { return false }
+    if (reach[key]) {
+      result.states = result.states+1u64
+      val root = ref[delivered]
+      val before = result.edges
+      for (op in 0u64 until n+groups) {
+        val g = if (op < n) { op/span } else { op-n }
+        val mask = groupMask(g*span,groupEnd(n,span,g))
+        val local = ref[leaves & mask]
+        val bit = 1u64 << op
+        var current = if (op < n) { local } else { root }
+        val part = if (op < n) { ref[bit] } else { local }
+        val expected = if (op < n) { mask } else { all }
+        val enabled = (key & bit) == 0u64 && (op < n || (leaves & mask) == mask)
+        val accepted = (op < n || completeVotes(local,mask)) &&
+          addVote(current,expected,part.seen,part.minimum,part.total)
+        if (enabled != accepted) { return false }
+        if (accepted) {
+          val next = key | bit
+          val wanted = if (op < n) { (leaves & mask) | bit } else { delivered | mask }
+          if (current != ref[wanted] || next <= key || next >= limit) { return false }
+          reach[next] = true
+          result.edges = result.edges+1u64
+        } else if (current != (if (op < n) { local } else { root })) { return false }
+      }
+      val terminal = key == limit-1u64
+      if ((before == result.edges) != terminal || completeVotes(root,all) != terminal) { return false }
+      if (terminal) {
+        if (root != ref[all]) { return false }
+        result.ends = result.ends+1u64
+      }
+    }
+  }
+  true
+}
+
+fun main(io: &mut Io) {
+  if (!settlementCuts()) { return }
+  var result = Coverage(0u64,0u64,0u64)
+  var cases = 1u64
+  for (n in 1u64 until MAX_WORKERS+1u64) {
+    cases = cases*3u64
+    for (a in 0u64 until cases) {
+      if (!explore(n,a,result)) { return }
+    }
+  }
+  io.out.printU64(result.states)
+  io.out.printU64(result.edges)
+  io.out.printU64(result.ends)
+}

@@ -35,19 +35,24 @@ fun validOptions(o: Options): Bool =
   o.run != 0u64 && o.epoch != 0u64 && o.chunk > 0u64 && o.chunk <= WAVE_BYTES &&
   o.timeout > 0u64 && o.timeout <= 60000u64
 
-fun header(ch: &Channel, kind: U64, round: U64): Bytes {
+fun header(ch: &Channel, kind: U64, round: U64): Bytes = headerFor(ch,kind,round,ch.owner)
+
+private fun headerFor(ch: &Channel, kind: U64, round: U64, owner: U64): Bytes {
   var b = Bytes()
   pushWord(b,CONTROL_VERSION)
   pushWord(b,kind)
   pushWord(b,ch.run)
   pushWord(b,ch.epoch)
   pushWord(b,round)
-  pushWord(b,ch.owner)
+  pushWord(b,owner)
   b
 }
 
-fun control(ch: &Channel, kind: U64, round: U64, a: U64, b: U64, d: U64): Bytes {
-  var msg = header(ch,kind,round)
+fun control(ch: &Channel, kind: U64, round: U64, a: U64, b: U64, d: U64): Bytes =
+  controlFor(ch,ch.owner,kind,round,a,b,d)
+
+fun controlFor(ch: &Channel, owner: U64, kind: U64, round: U64, a: U64, b: U64, d: U64): Bytes {
+  var msg = headerFor(ch,kind,round,owner)
   pushWord(msg,a)
   pushWord(msg,b)
   pushWord(msg,d)
@@ -56,9 +61,12 @@ fun control(ch: &Channel, kind: U64, round: U64, a: U64, b: U64, d: U64): Bytes 
 }
 
 fun identified(b: &Bytes, ch: &Channel, kind: U64, round: U64): Bool =
+  identifiedAs(b,ch,ch.owner,kind,round)
+
+fun identifiedAs(b: &Bytes, ch: &Channel, owner: U64, kind: U64, round: U64): Bool =
   b.len == WAVE_BYTES && readWord(b,0u64) == CONTROL_VERSION && readWord(b,8u64) == kind &&
   readWord(b,16u64) == ch.run && readWord(b,24u64) == ch.epoch &&
-  readWord(b,32u64) == round && readWord(b,40u64) == ch.owner
+  readWord(b,32u64) == round && readWord(b,40u64) == owner
 
 fun fields(b: &Bytes, i: U64): U64 = readWord(b,48u64 + i*8u64)
 

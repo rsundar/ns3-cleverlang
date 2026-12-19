@@ -1,0 +1,6 @@
+[package]
+name = "grouptest"
+
+[deps]
+processwaves = { path = "../../../../cluster" }
+waves = { path = "../../../../distributed" }

@@ -1,0 +1,67 @@
+package processwaves
+import waves.*
+import actors.pushWord
+
+// These operations are legal only on root <-> manager connections.
+// The legacy protocol between a manager and an owner is unchanged.
+const JOIN_GROUP: U64 = 20u64
+const GROUP_HEAD: U64 = 21u64
+const GROUP_SEAL: U64 = 22u64
+const ROUTES_END: U64 = 23u64
+const GROUP_SETTLED: U64 = 24u64
+const GROUP_DONE: U64 = 25u64
+
+// Split the real roster into contiguous ranges, never padding idle owners.
+// A two-owner test can exercise a single manager. Larger trees use two.
+fun spanFor(n: U64): U64 = if (n == 2u64) { n } else { (n+1u64)/2u64 }
+fun groupEnd(n: U64, span: U64, g: U64): U64 = leastTick(n,(g+1u64)*span)
+fun groupMask(start: U64, end: U64): U64 = (1u64 << end) - (1u64 << start)
+fun laneBit(src: U64, dst: U64): U64 = 1u64 << (src*MAX_WORKERS+dst)
+
+// A receipt or vote can consume only a nonempty, disjoint subset of the
+// outstanding obligations. These masks cover all 8*8 directed routes.
+fun freshPart(expected: U64, seen: U64, part: U64): Bool =
+  part != 0u64 && (part & expected) == part && (part & seen) == 0u64
+
+data Votes(val seen: U64, val minimum: U64, val total: U64)
+fun votes(): Votes = Votes(0u64,NO_RANK,0u64)
+
+fun addVote(v: &mut Votes, expected: U64, part: U64, tick: U64, processed: U64): Bool {
+  if (!freshPart(expected,v.seen,part) || v.total > MAX_REGISTRATIONS ||
+      processed > MAX_REGISTRATIONS-v.total) { return false }
+  v.seen = v.seen | part
+  v.minimum = leastTick(v.minimum,tick)
+  v.total = v.total + processed
+  true
+}
+
+fun completeVotes(v: &Votes, expected: U64): Bool = expected != 0u64 && v.seen == expected
+
+// Include four exact head witnesses. The root independently checks them
+// against its queue mirror before allowing even an empty reduction.
+fun headSummary(ch: &Channel, round: U64, v: &Votes, ledger: U64, heads: &Buf<U64>): Bytes {
+  var b = header(ch,GROUP_HEAD,round)
+  pushWord(b,v.seen)
+  pushWord(b,v.minimum)
+  pushWord(b,v.total)
+  pushWord(b,ledger)
+  for (i in 0u64 until 4u64) {
+    pushWord(b,if (i < heads.len) { heads[i] } else { NO_RANK })
+  }
+  b
+}
+
+fun checkSummary(b: &Bytes, ch: &Channel, round: U64, v: &Votes, ledger: U64,
+                 heads: &Buf<U64>): Bool {
+  if (!identified(b,ch,GROUP_HEAD,round) || heads.len > 4u64 ||
+      fields(b,0u64) != v.seen || fields(b,1u64) != v.minimum ||
+      fields(b,2u64) != v.total || fields(b,3u64) != ledger) { return false }
+  for (i in 0u64 until 4u64) {
+    val t = if (i < heads.len) { heads[i] } else { NO_RANK }
+    if (fields(b,i+4u64) != t) { return false }
+  }
+  true
+}
+
+fun matchesControl(b: &Bytes, ch: &Channel, op: U64, round: U64, a: U64, c: U64, d: U64): Bool =
+  canonical(b,ch,op,round) && fields(b,0u64) == a && fields(b,1u64) == c && fields(b,2u64) == d

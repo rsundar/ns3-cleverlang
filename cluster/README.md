@@ -1,6 +1,6 @@
 # Phase 5 · Event processes on loopback
 
-One CleverLang coordinator and one to eight independent CleverLang worker processes run the causal event engine on IPv4 loopback. Each worker advances its own production event queue and runs callbacks only for the contexts it owns. All participants start with the same program and placement. The coordinator keeps a mirror of queue metadata and assembles the global history. It never evaluates the callback rules. The [test executable](../tests/dst/process/main.clvr) runs the independent serial oracle only after the network session finishes.
+One CleverLang root, optional [group managers](#hierarchical-coordination), and one to eight independent CleverLang worker processes run the causal event engine on IPv4 loopback. Each worker advances its own production event queue and runs callbacks only for the contexts it owns. All participants start with the same program and placement. The coordinator keeps a mirror of queue metadata and assembles the global history. It never evaluates the callback rules. The [test executable](../tests/dst/process/main.clvr) runs the independent serial oracle only after the network session finishes.
 
 ## Run from the repository root
 
@@ -13,9 +13,9 @@ python3 -B tests/dst/verify.py --process-bench
 python3 -B tests/dst/verify.py --process-profile
 ```
 
-The [Python supervisor](../tests/dst/process/check.py) starts native executables, supplies the configuration, measures resources and injects failures. Only the native processes execute simulation work. For each session the coordinator calls `listen(0)` on 127.0.0.1. Each worker connects to the assigned port on its own TCP connection. The order in which connections arrive does not define ownership.
+The [Python supervisor](../tests/dst/process/check.py) starts native executables, supplies the configuration, measures resources and injects failures. Only the native processes execute simulation work. The root and each manager call `listen(0)` on 127.0.0.1. Each worker connects to its parent on its own TCP connection. The benchmark and profiler each run both topologies. The order in which connections arrive does not define ownership.
 
-## Protocol
+## Flat protocol
 
 ```mermaid
 sequenceDiagram
@@ -50,6 +50,47 @@ The diagram shows one route. Every worker can be both sender and receiver. Local
 4. After all settlements the coordinator commits and sends the new ledger length and assigned ranks. Each destination admits only its staged children in increasing rank order. Remote ranks occupy placeholder entries. Empty waves terminate only after the closed input has drained and every owner has confirmed shutdown.
 5. [wire.clvr](src/wire.clvr) groups up to 292 whole frames (32,704 bytes) per connection in each direction. A full buffer or a protocol boundary triggers a flush. For example, a worker flushes its observations with `SEALED` and the coordinator flushes `COMMITTED` with the new ranks. The reader preserves leftover bytes across calls, including partial frames. A monotonic deadline bounds each flush and each wait for the missing bytes of a frame. Deadlines never advance simulation time. Control frames contain a separate version, operation, run, epoch, wave, owner and eight argument words. Misframing, stale messages, unexpected EOF, missing receipts and timeouts fail the session. The supervisor requires every process to report success.
 
+## Hierarchical coordination
+
+The flat topology remains available. For the tree path each manager runs in its own CleverLang process. A root has one manager at widths 1 and 2 and two managers at widths 3 through 8. Each manager owns a contiguous range of one to four worker connections. For five workers the groups are 0–2 and 3–4. The root has no direct connection to a leaf in tree mode.
+
+```mermaid
+flowchart TD
+    R["Root · coordinateGroups"] <-->|"summaries, events, receipts"| A["Manager 0 · manageGroup"]
+    R <-->|"summaries, events, receipts"| B["Manager 1 · manageGroup"]
+    A <--> W0["Worker 0"]
+    A <--> W1["Worker 1"]
+    A <--> W2["Worker 2"]
+    B <--> W3["Worker 3"]
+    B <--> W4["Worker 4"]
+```
+
+[main.clvr](../tests/dst/process/main.clvr) selects the native role. [manager.clvr](src/manager.clvr) accepts only the configured leaf IDs, connects upstream with `JOIN_GROUP`, and uses the existing leaf protocol on its downstream sockets. [reduction.clvr](src/reduction.clvr) defines the group boundaries, membership and route masks. The root's [coordinateGroups](src/coordinator.clvr) independently checks each reduction against the existing queue mirror. The logical binary tree in [hierarchy.clvr](../distributed/src/hierarchy.clvr) remains a second check on the minimum and completion barriers. Its shape can differ from the TCP groups.
+
+| Gate | Manager obligation | Root obligation |
+|---|---|---|
+| Report | Collect one head per owner. Validate ledger length and each cumulative callback count. Send one `GROUP_HEAD` with coverage, minimum, total, ledger length and up to four exact heads. | Match all witnesses against the mirror, require disjoint and complete groups, and check the global minimum before granting. |
+| Seal | Forward observations and children in owner order. Match each leaf's tick, cumulative completions and wave emissions before sending `GROUP_SEAL`. | Consume exactly the eligible owner prefixes. Check each seal's roster and totals before beginning any transfer. |
+| Settle | Validate the route set against `ROUTES_END`, flush destinations, check and forward the actual receipts in route order, then send `GROUP_SETTLED`. | Match every real receipt to its pending slot and require the exact group route mask, child count and tick before commit. A group with no incoming routes needs no settlement message. |
+| Install | Split a single group commit into per-owner counts and route ranks in increasing order. | Assign ranks globally by parent and child ordinal. Recheck progress on the next report. |
+| Drain | Require `STOPPED` from every member before sending `GROUP_DONE`. | Require empty queues, a fully processed ledger and every group's shutdown confirmation. |
+
+Every frame is bound to the run, epoch, wave and expected operation. A disconnected manager aborts the session. No manager can replace a missing peer receipt with a summary. Managers are trusted participants, and the protocol does not authenticate peers.
+
+### Verification bounds
+
+The [ten additional kernel laws](../tests/dst/process/reduction.clvr) cover disjoint membership, progress, order independence, exact minima, idle detection, bounded sums, all eight partitions and the 64 distinct directed receipt slots. The [native state checker](../tests/dst/process/graph/main.clvr) applies the production vote function to each candidate delivery and compares every result to an independent flat fold.
+
+For each width 1–8, every leaf has one of three head values (0, 7, idle). Every branch of size k has 2^k subsets of delivered leaves plus one state for forwarding the completed branch. The checker explores all interleavings of those deliveries including delayed summaries, disabled operations and duplicates. It checks reachability, strict progress, and exactly one terminal decision per assignment. The [supervisor](../tests/dst/process/check.py) independently computes the expected product graph sizes.
+
+| Head assignments | Reachable states | Enabled transitions | Terminal decisions |
+|---:|---:|---:|---:|
+| 9,840 | 2,303,208 | 8,696,400 | 9,840 |
+
+The [settlement checker](../tests/dst/process/graph/settlement.clvr) separately examines four workers in two groups, with zero or one same-tick child per source and every possible destination. It enumerates 625 route plans, 37,345 reachable cuts and 91,904 enabled transitions. The model distinguishes receipts pending at the leaf, received at the manager and received at the root. It checks the real transfer slots, duplicate handling, group certificate guards, commit and the following grant. It permits independent receipt orders even where a particular FIFO restricts arrival order.
+
+These exhaustive results cover the bounded reduction and settlement models. Actual TCP scheduling, arbitrary program behavior and process failures are tested separately. The process campaign pairs the flat and hierarchical runs for each of 96 placements and compares every callback, wave count and owner count. It also checks 24 hierarchy faults, including every corrupted head word, malformed seals, missing or repeated receipts, invalid settlement, duplicate membership, loss of a manager and incomplete shutdown. Both optimized and sanitizer builds run the campaign. Recording saves the paired seven-process session under `tree/` alongside the five-process flat trace.
+
 ## Test coverage and evidence
 
 The [seven kernel laws](../tests/dst/process/laws.clvr) check byte progress, buffer bounds, grant order and monotonic registration. They cover arithmetic guards. The [finite equivalence proof](../acceptance/causal/Equivalence.lean) assumes complete, ordered commits. Native tests check those assumptions at the process boundary.
@@ -60,9 +101,38 @@ The captured four-worker session uses graph seed 3. Its JSON report contains the
 
 ## Loopback measurements
 
+### Flat versus hierarchical coordination
+
+The same executable ran both topologies on arm64 macOS, with one warm-up and five measured sessions per configuration. Both execute 3,072 callbacks over 32 pipelines. The first workload spreads 1,024 roots over eight ticks, the second releases all roots at tick zero. Timing starts after the root accepts all peers and includes acknowledged shutdown. Startup, tracing, profiling and the serial comparison are excluded. All runs passed the serial oracle. Medians below compare the two paths in this build. The [pushed flat checkpoint](https://github.com/rsundar/ns3-cleverlang/commit/297efcd142605260b3a87691432e7a9e2065e5d2) was also run separately.
+
+| Callbacks per wave | Workers | Flat ms | Tree ms | Flat events/s | Tree events/s | Peak sum MiB flat → tree |
+|---:|---:|---:|---:|---:|---:|---:|
+| 128 | 1 | 9.812 | 14.503 | 313,086 | 211,818 | 6.00 → 7.95 |
+| 128 | 2 | 8.178 | 15.933 | 375,642 | 192,807 | 8.92 → 10.88 |
+| 128 | 4 | 11.605 | 19.295 | 264,713 | 159,212 | 14.66 → 18.38 |
+| 128 | 8 | 21.655 | 30.574 | 141,861 | 100,478 | 26.02 → 29.70 |
+| 1,024 | 1 | 3.119 | 5.318 | 984,931 | 577,661 | 6.14 → 8.06 |
+| 1,024 | 2 | 3.165 | 5.863 | 970,616 | 523,964 | 9.00 → 10.95 |
+| 1,024 | 4 | 3.812 | 9.335 | 805,876 | 329,084 | 14.77 → 18.67 |
+| 1,024 | 8 | 10.346 | 11.711 | 296,926 | 262,317 | 26.36 → 30.20 |
+
+The hierarchy reduced root fan-in but was slower at every width here. At eight workers and 128 callbacks per wave the instrumented root made **75% fewer socket calls**. Its time inside timed receive increased from 13.06 ms to 27.21 ms, including waits for managers. Each observation, record and rank still passes through the root. The additional hop nearly doubled total application traffic. For these small loopback workloads, use the flat path for throughput.
+
+| 24-wave metric at eight workers | Flat | Tree |
+|---|---:|---:|
+| Root TCP connections | 8 | 2 |
+| Root send + read calls | 520 + 520 | 130 + 130 |
+| Root send time | 7.94 ms | 2.21 ms |
+| Root payload bytes | 1,150,464 | 1,090,432 |
+| Payload bytes across all links | 1,150,464 | 2,240,896 |
+
+The benchmark counts each transmitted application byte once per link. The memory column sums per-process peak resident sizes, including managers and the root oracle. Peaks can occur at different times. The [profiler](../tests/dst/process/profile_tcp.py) instruments a separate build and reports the root, summed workers and summed managers. Process wall times overlap.
+
+### Earlier flat transport optimization
+
 On arm64 macOS, the coordinator ran 32 pipelines with 1,024 roots and two child transfers per root. Each width had one warm-up and five timed runs. The timer starts after accepting all workers and ends after shutdown. It excludes process creation, tracing, profiling and the serial oracle. Each result passed the oracle. Timings are medians and speedups compare the same worker count against a fresh run of [d98173d](https://github.com/rsundar/ns3-cleverlang/commit/d98173df65b08e5d8055033be3dff4511821edc8).
 
-### 24 waves of 128 callbacks
+#### 24 waves of 128 callbacks
 
 | Workers | Before ms | After ms | Before events/s | After events/s | Speedup | Peak sum MiB before → after | Payload bytes |
 |---:|---:|---:|---:|---:|---:|---:|---:|
@@ -73,7 +143,7 @@ On arm64 macOS, the coordinator ran 32 pipelines with 1,024 roots and two child 
 
 Memory is the median sum of per-process peak resident sizes, including the coordinator and its oracle. The peaks need not coincide. Application bytes count both directions once and stayed unchanged at each width.
 
-### Why throughput plateaued at four workers
+#### Why throughput plateaued at four workers
 
 The [profiler](../tests/dst/process/profile_tcp.py) instruments a disposable copy of the generated C. Phase times exclude nested phases. Socket times measure the CleverLang send and timed receive APIs, including waits. They overlap the phase times. Worker times sum across concurrent processes. The table reports coordinator medians from separate profiling runs.
 
@@ -88,7 +158,7 @@ Originally each 112-byte frame required its own send and each route waited for a
 
 In intermediate four-worker runs, batching up to 128 frames reduced the median to 15.99 ms. Allowing multiple routes to await receipts concurrently brought it to 12.15 ms. The final 292-frame limit fits one 128-callback wave with one child per callback and its seal in a single buffer. At four workers the coordinator used 94.7% fewer socket calls than the original.
 
-### Three waves of 1,024 callbacks
+#### Three waves of 1,024 callbacks
 
 The second benchmark places all roots at tick zero instead of spreading them over eight ticks. It keeps the same 3,072 callbacks and placement rule. These are measurements of the buffered implementation.
 

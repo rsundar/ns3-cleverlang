@@ -36,6 +36,7 @@ Four of the five [planned stages](../docs/deterministic-simulation-testing.md#de
 
 - [x] [Run the causal engine on separate CleverLang processes](../cluster/README.md) with worker-owned event queues, global grants, staged transfers, destination receipts and acknowledged shutdown.
 - [x] Check every width from one to eight. Exercise process loss, disconnects, partial frames, stalled writes and invalid receipts. Record and compare frame traces with `--processes --record DIR` and `--process-replay DIR`.
+- [x] [Aggregate worker reports in separate CleverLang managers](../cluster/README.md#hierarchical-coordination). Check all bounded reduction states and compare the flat and hierarchical histories.
 - [x] [Measure loopback throughput, traffic and memory](../cluster/README.md#loopback-measurements) with `--process-bench`.
 - [ ] Run across separate hosts and repeat the placement, failure and scaling campaigns.
 

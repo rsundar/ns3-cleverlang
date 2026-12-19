@@ -1,0 +1,130 @@
+package grouptest
+import waves.*
+import processwaves.*
+
+// Four sources, each sending zero or one same-tick child to any owner.
+// A base-13 digit encodes absent or (four destinations x three cuts):
+// waiting at leaf, acknowledged at manager, acknowledged at root.
+// Two other bits mark delivered group settlements. Allow independent
+// lane arrivals, including orders that a particular TCP FIFO excludes.
+private fun checkCut(key: U64, certificates: U64, coverage: &mut Coverage): Bool {
+  var ids = Buf<U64>()
+  var wanted = Buf<U64>()
+  var local = Buf<U64>()
+  var root = Buf<U64>()
+  var counts = Buf<U64>()
+  for (i in 0u64 until 4u64) { ids.push(i) }
+  for (g in 0u64 until 2u64) {
+    wanted.push(0u64)
+    local.push(0u64)
+    root.push(0u64)
+    counts.push(0u64)
+  }
+  var s = cluster(ids,4u64,8u64)
+  for (i in 0u64 until 4u64) {
+    if (!rootEvent(s,Event(7u64,i.truncU32(),0u32,i))) { return false }
+  }
+  if (!closeRoots(s)) { return false }
+  for (i in 0u64 until 4u64) { if (!report(s,i,0u64)) { return false } }
+  if (!grantWave(s)) { return false }
+  var digits = key
+  var forwarded = 0u64
+  var active = 0u64
+  var incomplete = 0u64
+  var enabled = 0u64
+  for (i in 0u64 until 4u64) {
+    if (dispatchEvent(s,i,0u64) != i) { return false }
+    val digit = digits%13u64
+    digits = digits/13u64
+    if (digit != 0u64) {
+      val dst = (digit-1u64)/3u64
+      val stage = (digit-1u64)%3u64
+      val g = dst/2u64
+      val bit = laneBit(i,dst)
+      if (!emitChild(s,i,0u64,i,Event(7u64,dst.truncU32(),0u32,i))) { return false }
+      active = active | (1u64 << g)
+      wanted[g] = wanted[g] | bit
+      counts[g] = counts[g]+1u64
+      if (stage != 0u64) {
+        if (!freshPart(wanted[g],local[g],bit)) { return false }
+        local[g] = local[g] | bit
+        if (freshPart(wanted[g],local[g],bit)) { return false }
+      }
+      if (stage == 2u64) { forwarded = forwarded | (1u64 << i) }
+      else {
+        enabled = enabled+1u64
+        incomplete = incomplete | (1u64 << g)
+      }
+    }
+    if (!finishEvent(s,i,0u64,i) || !sealWave(s,i,0u64)) { return false }
+  }
+  // The independent specification permits certificates only for nonempty
+  // groups whose every obligation has already reached the root.
+  val eligible = active ^ incomplete
+  if ((certificates & eligible) != certificates) { return true }
+  if (!beginTransfers(s)) { return false }
+  for (i in 0u64 until s.links.len) {
+    if (!sendTransfer(s,i,MANIFEST) || !deliverTransfer(s,i,MANIFEST) ||
+        !sendTransfer(s,i,RECORD) || !deliverTransfer(s,i,RECORD) ||
+        !sendTransfer(s,i,RECEIPT)) { return false }
+  }
+  for (i in 0u64 until s.links.len) {
+    val lane = s.links.len-i-1u64
+    val src = s.links[lane].src
+    val dst = s.links[lane].dst
+    val g = dst/2u64
+    val ack = decodeEnvelope(encodeEnvelope(peekTransfer(s,lane,RECEIPT)))
+    val received = (forwarded & (1u64 << src)) != 0u64
+    if (received) {
+      if (!freshPart(local[g],root[g],laneBit(src,dst)) ||
+          receiveTransfer(s,lane,ack) != ACCEPTED || receiveTransfer(s,lane,ack) != DUPLICATE) { return false }
+      root[g] = root[g] | laneBit(src,dst)
+    }
+    if (published(s,SETTLED,src) != received) { return false }
+  }
+  var authorized = true
+  for (g in 0u64 until 2u64) {
+    val bit = 1u64 << g
+    val complete = wanted[g] != 0u64 && root[g] == wanted[g] && local[g] == wanted[g]
+    if (complete != ((eligible & bit) != 0u64)) { return false }
+    if (wanted[g] != 0u64) {
+      val ch = channel(0u64,g,Options(1u64,1u64,WAVE_BYTES,100u64,false))
+      val msg = control(ch,GROUP_SETTLED,0u64,local[g],counts[g],7u64)
+      val valid = matchesControl(msg,ch,GROUP_SETTLED,0u64,wanted[g],counts[g],7u64)
+      if (valid != (local[g] == wanted[g]) ||
+          matchesControl(msg,ch,GROUP_SETTLED,1u64,wanted[g],counts[g],7u64) ||
+          matchesControl(msg,ch,GROUP_SETTLED,0u64,wanted[g],counts[g],8u64)) { return false }
+      if ((certificates & bit) == 0u64) {
+        authorized = false
+        if (complete) { enabled = enabled+1u64 }
+      } else if (!valid) { return false }
+    }
+  }
+  val terminal = certificates == active
+  val children = s.links.len
+  if (readyMask(branchAt(s,SETTLED,1u64).mask) != (incomplete == 0u64) ||
+      (incomplete != 0u64 && commitWave(s)) ||
+      (enabled == 0u64) != terminal || (authorized && commitWave(s)) != terminal) { return false }
+  if (terminal) {
+    if (s.round != 1u64 || s.ledger.len != 4u64+children) { return false }
+    for (i in 0u64 until 4u64) { if (!report(s,i,1u64)) { return false } }
+    if (!grantWave(s) || (s.phase == DRAINED) != (children == 0u64) || s.tick != 7u64) { return false }
+    coverage.ends = coverage.ends+1u64
+  } else if (s.round != 0u64 || s.ledger.len != 4u64) { return false }
+  coverage.states = coverage.states+1u64
+  coverage.edges = coverage.edges+enabled
+  true
+}
+
+fun settlementCuts(): Bool {
+  var result = Coverage(0u64,0u64,0u64)
+  for (key in 0u64 until 28561u64) {
+    for (bits in 0u64 until 4u64) {
+      if (!checkCut(key,bits,result)) { return false }
+    }
+  }
+  // For k active lanes the group has 3^k states plus a certificate
+  // state if k>0, and 2*k*3^(k-1)+1 edges if nonempty. Sum the product
+  // of both groups over the 5^4 possible route plans.
+  result.states == 37345u64 && result.edges == 91904u64 && result.ends == 625u64
+}
